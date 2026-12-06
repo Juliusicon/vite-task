@@ -9,12 +9,14 @@ mod scheduler;
 pub mod spawn;
 #[cfg(fspy)]
 pub mod tracked_accesses;
+pub mod units;
 #[cfg(windows)]
 mod win_job;
 
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
+    io::Write as _,
     sync::Arc,
     time::Instant,
 };
@@ -432,16 +434,32 @@ async fn run(
     //    error, `start()` is never called — there is no valid status to show.
     //    A lookup can take a while, especially a remote one. If the run was
     //    cancelled meanwhile, neither start the process nor restore outputs.
-    let lookup = lookup_cache(
-        cache_metadata,
-        cache,
-        workspace_root,
-        cache_dir,
-        run_kind,
-        file_check,
-        &cancel_token,
-    )
-    .await?;
+    let units_config = cache_metadata.and_then(|m| m.units_config.as_ref().map(|u| (m, u)));
+    let (lookup, units_plan, units_message) = if let Some((metadata, units_config)) = units_config {
+        units::lookup(
+            metadata,
+            units_config,
+            cache,
+            workspace_root,
+            cache_dir,
+            run_kind,
+            file_check,
+            &cancel_token,
+        )
+        .await?
+    } else {
+        let lookup = lookup_cache(
+            cache_metadata,
+            cache,
+            workspace_root,
+            cache_dir,
+            run_kind,
+            file_check,
+            &cancel_token,
+        )
+        .await?;
+        (lookup, None, vt_str::Str::default())
+    };
     if cancel_token.is_cancelled() {
         return Err(Report::Cancelled);
     }
@@ -460,6 +478,7 @@ async fn run(
             if run_kind == RunKind::Dry {
                 return Ok(Report::CacheHit);
             }
+            let _ = stdio_config.writers.stdout_writer.write_all(units_message.as_bytes());
             return Ok(replay_cache_hit(
                 &mut stdio_config,
                 &hit,
@@ -482,6 +501,8 @@ async fn run(
     if run_kind == RunKind::Dry {
         return Ok(Report::WouldSpawn);
     }
+    let mut stdio_config = stdio_config;
+    let _ = stdio_config.writers.stdout_writer.write_all(units_message.as_bytes());
 
     // 4. Fold the cache/fspy/stdio decisions into the typed mode.
     let mut mode = ExecutionMode::build(cache_metadata, stdio_config, globbed_inputs)
@@ -493,12 +514,17 @@ async fn run(
     // 5. Spawn. Returns pipes (Piped) or `None` (Inherited) plus a
     //    cancellation-aware wait future.
     let (spawn_stdio, fspy_enabled) = mode.spawn_config();
+    let mut injected_envs = mode.injected_envs();
+    if let Some(plan) = &units_plan {
+        injected_envs
+            .push((OsStr::new(units::UNITS_FILE_ENV_NAME), plan.file_path().as_path().as_os_str()));
+    }
     let child = spawn(
         &spawn_execution.spawn_command,
         fspy_enabled,
         spawn_stdio,
         fast_fail_token.clone(),
-        mode.injected_envs(),
+        injected_envs,
     )
     .await
     .map_err(|err| Report::failed(ExecutionError::Spawn(err)))?;
@@ -553,6 +579,21 @@ async fn run(
     //    update errors are reported but do not affect the exit status we
     //    return — the process ran, so we return its actual status.
     let (cache_update, error) = match mode {
+        ExecutionMode::Cached { state, mut pipe_writers } if let Some(plan) = &units_plan => {
+            units::update(
+                cache,
+                workspace_root,
+                cache_dir,
+                state,
+                plan,
+                &outcome,
+                reports.as_ref(),
+                duration,
+                &cancel_token,
+                &mut pipe_writers.stdout_writer,
+            )
+            .await
+        }
         ExecutionMode::Cached { state, .. } => {
             cache_update::update_cache(
                 cache,

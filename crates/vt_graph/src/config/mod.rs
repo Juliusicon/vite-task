@@ -85,7 +85,27 @@ impl ResolvedTaskOptions {
                     glob_resolver,
                 )?;
 
+                let units_config = enabled_cache_config
+                    .units
+                    .as_ref()
+                    .map(|units| {
+                        let units = ResolvedGlobConfig::from_user_config(
+                            Some(units),
+                            dir,
+                            workspace_root,
+                            glob_resolver,
+                        )?;
+                        // A unit's own reads are what fspy finds its process
+                        // tree making, so its inputs can't be listed by hand.
+                        if units.includes_auto || !input_config.includes_auto {
+                            return Err(ResolveTaskConfigError::UnitsNeedAutoInput);
+                        }
+                        Ok(Box::new(units))
+                    })
+                    .transpose()?;
+
                 Some(CacheConfig {
+                    units_config,
                     remote_cache_allowed: enabled_cache_config.remote.unwrap_or(true),
                     env_config: EnvConfig {
                         fingerprinted_envs: enabled_cache_config
@@ -111,6 +131,10 @@ pub struct CacheConfig {
     pub env_config: EnvConfig,
     pub input_config: ResolvedGlobConfig,
     pub output_config: ResolvedGlobConfig,
+    /// The task's units, see `cache.units`. Globs relative to the workspace
+    /// root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub units_config: Option<Box<ResolvedGlobConfig>>,
 }
 
 /// Resolved input configuration for cache fingerprinting.
@@ -395,6 +419,11 @@ pub enum ResolveTaskConfigError {
         #[source]
         source: Box<wax::BuildError>,
     },
+
+    /// `cache.units` with `{auto: true}` in it, or without automatic input
+    /// tracking
+    #[error("`cache.units` takes globs only and needs automatic input tracking (`{{auto: true}}`)")]
+    UnitsNeedAutoInput,
 }
 
 impl ResolvedTaskConfig {
@@ -808,5 +837,55 @@ mod tests {
         assert!(config.positive_globs.contains("configs/**"));
         assert_eq!(config.negative_globs.len(), 1);
         assert!(config.negative_globs.contains("dist/**"));
+    }
+
+    fn resolve_units(
+        input: Option<UserInputsConfig>,
+        units: UserInputsConfig,
+    ) -> Result<Option<Box<ResolvedGlobConfig>>, ResolveTaskConfigError> {
+        let (pkg, ws) = test_paths();
+        let options = UserTaskOptions {
+            cache_config: Some(UserCacheConfig::with_config(user::EnabledCacheConfig {
+                input,
+                units: Some(units),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let resolved =
+            ResolvedTaskOptions::resolve(options, &Arc::from(pkg), &ws, &GlobResolver::default())?;
+        Ok(resolved.cache_config.unwrap().units_config)
+    }
+
+    #[test]
+    fn test_units_resolve_relative_to_the_package() {
+        let units = resolve_units(
+            None,
+            vec![
+                UserInputEntry::Glob("src/**/*.test.ts".into()),
+                UserInputEntry::Glob("!src/slow/**".into()),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!units.includes_auto);
+        assert_eq!(
+            units.positive_globs,
+            BTreeSet::from([Str::from("packages/my-pkg/src/**/*.test.ts")])
+        );
+        assert_eq!(
+            units.negative_globs,
+            BTreeSet::from([Str::from("packages/my-pkg/src/slow/**")])
+        );
+    }
+
+    #[test]
+    fn test_units_need_auto_input_and_no_auto_entry() {
+        let glob = || vec![UserInputEntry::Glob("src/**".into())];
+        let without_auto = resolve_units(Some(glob()), glob());
+        assert!(matches!(without_auto, Err(ResolveTaskConfigError::UnitsNeedAutoInput)));
+        let auto_unit =
+            resolve_units(None, vec![UserInputEntry::Auto(AutoTracking { auto: true })]);
+        assert!(matches!(auto_unit, Err(ResolveTaskConfigError::UnitsNeedAutoInput)));
     }
 }

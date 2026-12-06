@@ -18,7 +18,7 @@ use std::{io, process::ExitStatus, sync::LazyLock};
 
 pub use command::Command;
 pub use error::TrackingIncomplete;
-pub use fspy_shared::ipc::{IpcPath, PathAccess};
+pub use fspy_shared::ipc::{IpcPath, PathAccess, PidAccess, ProcessCreated, Record, UNKNOWN_PID};
 use futures_util::future::BoxFuture;
 pub use os_impl::PathAccessIterable;
 use os_impl::SpyImpl;

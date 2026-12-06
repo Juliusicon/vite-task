@@ -10,7 +10,7 @@ use std::{
 
 use fspy_detours_sys::{DetourCopyPayloadToProcess, DetourUpdateProcessWithDll};
 use fspy_shared::{
-    ipc::{PathAccess, channel::channel},
+    ipc::{PathAccess, Record, channel::channel},
     windows::{PAYLOAD_ID, Payload},
 };
 use futures_util::FutureExt;
@@ -41,6 +41,12 @@ impl PathAccessIterable {
     /// appear in an unspecified order relative to each other.
     pub fn iter(&self) -> impl Iterator<Item = PathAccess<'_>> {
         self.ipc_accesses.iter_path_accesses()
+    }
+
+    /// The accesses with the ids of the processes that made them, and the
+    /// child processes the traced processes started, in channel order.
+    pub fn iter_records(&self) -> impl Iterator<Item = Record<'_>> {
+        self.ipc_accesses.iter_records()
     }
 }
 

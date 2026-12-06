@@ -494,7 +494,8 @@ fn resolve_synthetic_cache_config(
             Ok(match synthetic_cache_config.into_enabled() {
                 Option::None => Option::None,
                 Some(enabled_cache_config) => {
-                    let EnabledCacheConfig { env, untracked_env, input, output, remote } =
+                    // Synthetic commands have no units; the parent's stay.
+                    let EnabledCacheConfig { env, untracked_env, input, output, remote, units: _ } =
                         enabled_cache_config;
                     parent_config.remote_cache_allowed &= remote.unwrap_or(true);
                     parent_config.env_config.fingerprinted_envs.extend(env.unwrap_or_default());
@@ -695,6 +696,7 @@ fn plan_spawn_execution(
                 execution_cache_key,
                 input_config: cache_config.input_config.clone(),
                 output_config: cache_config.output_config.clone(),
+                units_config: cache_config.units_config.clone(),
                 remote_cache: if cache_config.remote_cache_allowed {
                     resolved_remote_cache.cloned()
                 } else {
@@ -985,6 +987,7 @@ mod tests {
 
     fn parent_config(includes_auto: bool, positive_globs: &[&str]) -> CacheConfig {
         CacheConfig {
+            units_config: None,
             remote_cache_allowed: true,
             env_config: EnvConfig {
                 fingerprinted_envs: FxHashSet::default(),
@@ -1019,6 +1022,7 @@ mod tests {
                 input: None,
                 output: None,
                 remote: None,
+                units: None,
             }),
             &pkg,
             &ws,
@@ -1043,6 +1047,7 @@ mod tests {
                 input: Some(vec![UserInputEntry::Glob("config/**".into())]),
                 output: None,
                 remote: None,
+                units: None,
             }),
             &pkg,
             &ws,
@@ -1067,6 +1072,7 @@ mod tests {
                 input: Some(vec![UserInputEntry::Glob("config/**".into())]),
                 output: None,
                 remote: None,
+                units: None,
             }),
             &pkg,
             &ws,
@@ -1097,6 +1103,7 @@ mod tests {
                 ]),
                 output: None,
                 remote: None,
+                units: None,
             }),
             &pkg,
             &ws,
@@ -1125,6 +1132,7 @@ mod tests {
                 input: Some(vec![UserInputEntry::Glob("config/**".into())]),
                 output: None,
                 remote: None,
+                units: None,
             }),
             &pkg,
             &ws,
@@ -1151,6 +1159,7 @@ mod tests {
                 input: Some(vec![UserInputEntry::Glob("config/**".into())]),
                 output: None,
                 remote: None,
+                units: None,
             }),
             &pkg,
             &ws,
@@ -1187,6 +1196,7 @@ mod tests {
                 input: None,
                 output: None,
                 remote: Some(false),
+                units: None,
             }),
             &pkg,
             &ws,
@@ -1209,6 +1219,7 @@ mod tests {
                 input: Some(vec![UserInputEntry::Glob("!dist/**".into())]),
                 output: None,
                 remote: None,
+                units: None,
             }),
             &pkg,
             &ws,

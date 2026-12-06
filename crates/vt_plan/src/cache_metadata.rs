@@ -55,6 +55,11 @@ pub struct CacheMetadata {
     /// Used at execution time to determine what output files to archive.
     pub output_config: ResolvedGlobConfig,
 
+    /// The task's units (`cache.units`): each one is looked up and stored on
+    /// its own, and the task's own entry isn't used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub units_config: Option<Box<ResolvedGlobConfig>>,
+
     /// Remote cache for this execution: the one resolved for its `vp run` level,
     /// unless the task sets `cache.remote: false`. `None` means local caching only.
     pub remote_cache: Option<ResolvedRemoteCacheConfig>,

@@ -3,15 +3,22 @@ use std::{cell::SyncUnsafeCell, ffi::CStr, mem::MaybeUninit};
 use allocator_api2::alloc::Allocator;
 use fspy_detours_sys::DetourCopyPayloadToProcess;
 use fspy_shared::{
-    ipc::{PathAccess, channel::Sender},
+    ipc::{PathAccess, PidAccess, ProcessCreated, Record, channel::Sender},
     windows::{PAYLOAD_ID, Payload},
 };
-use winapi::{shared::minwindef::BOOL, um::winnt::HANDLE};
+use winapi::{
+    shared::minwindef::BOOL,
+    um::{
+        processthreadsapi::{GetCurrentProcessId, GetProcessId},
+        winnt::HANDLE,
+    },
+};
 
 pub struct Client<'a> {
     payload: Payload<'a>,
     payload_bytes: &'a [u8],
     ipc_sender: Option<Sender>,
+    pid: u32,
 }
 
 impl<'a> Client<'a> {
@@ -24,7 +31,9 @@ impl<'a> Client<'a> {
         // corrupts whatever that process is printing.
         let ipc_sender = payload.channel_conf.sender(allocator);
 
-        Self { payload, payload_bytes, ipc_sender }
+        // SAFETY: FFI call without arguments
+        let pid = unsafe { GetCurrentProcessId() };
+        Self { payload, payload_bytes, ipc_sender, pid }
     }
 
     pub fn send(&self, access: PathAccess<'_>) {
@@ -33,21 +42,32 @@ impl<'a> Client<'a> {
         };
         // The intercepted call proceeds whether or not the record could be
         // sent; a detours DLL can never panic its host.
-        sender.send(&access);
+        sender.send(&Record::Access(PidAccess { pid: self.pid, access }));
     }
 
     pub unsafe fn prepare_child_process(&self, child_handle: HANDLE) -> BOOL {
         // The payload propagates to children unchanged, so forward the bytes
         // this process was given instead of re-serializing.
         // SAFETY: FFI call to DetourCopyPayloadToProcess with valid handle and payload buffer
-        unsafe {
+        let copied = unsafe {
             DetourCopyPayloadToProcess(
                 child_handle,
                 &PAYLOAD_ID,
                 self.payload_bytes.as_ptr().cast(),
                 self.payload_bytes.len().try_into().unwrap(),
             )
+        };
+        // The child is still suspended, so this record precedes all of its
+        // accesses in the channel.
+        if copied != 0
+            && let Some(sender) = &self.ipc_sender
+        {
+            // SAFETY: FFI call with the child's valid process handle
+            let child_pid = unsafe { GetProcessId(child_handle) };
+            sender
+                .send(&Record::ProcessCreated(ProcessCreated { parent_pid: self.pid, child_pid }));
         }
+        copied
     }
 
     pub const fn ansi_dll_path(&self) -> &'a CStr {

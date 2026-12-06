@@ -12,7 +12,7 @@ use std::sync::Arc;
 use fspy_seccomp_unotify::supervisor::supervise;
 #[cfg(not(target_env = "musl"))]
 use fspy_shared::ipc::IpcStr;
-use fspy_shared::ipc::{PathAccess, channel::channel};
+use fspy_shared::ipc::{PathAccess, PidAccess, Record, UNKNOWN_PID, channel::channel};
 use fspy_shared_unix::{
     exec::ExecResolveConfig,
     payload::{Payload, encode_payload},
@@ -206,5 +206,11 @@ impl PathAccessIterable {
         let accesses_in_arena = self.exec_resolve_accesses.borrow_accesses().iter().copied();
         let accesses_in_shm = self.ipc_accesses.iter_path_accesses();
         accesses_in_arena.chain(accesses_in_shm)
+    }
+
+    /// The accesses as records. Unix tracking doesn't know which process
+    /// made an access, so every record has [`UNKNOWN_PID`].
+    pub fn iter_records(&self) -> impl Iterator<Item = Record<'_>> {
+        self.iter().map(|access| Record::Access(PidAccess { pid: UNKNOWN_PID, access }))
     }
 }

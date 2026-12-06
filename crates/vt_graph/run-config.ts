@@ -87,7 +87,14 @@ input?: Array<string | GlobWithBase | AutoTracking>,
  * - `{auto: true}` enables automatic output tracking
  * - Negative patterns (e.g. `"!dist/cache/**"`) exclude matched files
  */
-output?: Array<string | GlobWithBase | AutoTracking>, };
+output?: Array<string | GlobWithBase | AutoTracking>,
+/**
+ * Files the task reports on one by one, such as its test files, each
+ * cached on its own: a run starts only the units whose inputs changed
+ * and stores an entry for each unit that passed. Glob patterns as in
+ * `input`, without `{auto: true}`; needs automatic input tracking.
+ */
+units?: Array<string | GlobWithBase | AutoTracking>, };
 
 export type TaskDefinition = Task | Command;
 

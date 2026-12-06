@@ -7,8 +7,9 @@ use std::{
 
 use rustc_hash::FxHashMap;
 use vt_casefold::EnvName;
+pub use vt_ipc_shared::UnitStatus;
 use vt_ipc_shared::{
-    EnvQuery as IpcEnvQuery, GetEnvResponse, GetEnvsResponse, IPC_ENV_NAME, Request,
+    EnvQuery as IpcEnvQuery, GetEnvResponse, GetEnvsResponse, IPC_ENV_NAME, Request, UnitReport,
 };
 use vt_ipc_str::IpcStr;
 use vt_path::{self, AbsolutePath};
@@ -79,6 +80,36 @@ impl Client {
     pub fn ignore_output(&self, path: &OsStr) -> io::Result<()> {
         let ns = resolve_path(path)?;
         self.send(&Request::IgnoreOutput(&ns))
+    }
+
+    /// Reports the result of one unit of the task, such as one test file,
+    /// so the runner can cache it on its own. `pid` is the process that ran
+    /// the unit, `modules` the files the main process loaded for it.
+    /// Relative paths are resolved against the current working directory.
+    /// Fire-and-forget, as [`Self::ignore_input`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails to send, or if a relative path
+    /// cannot be resolved against the current working directory.
+    pub fn report_unit(
+        &self,
+        unit: &OsStr,
+        pid: u32,
+        status: UnitStatus,
+        modules: &[&OsStr],
+        output: &[u8],
+    ) -> io::Result<()> {
+        let unit = resolve_path(unit)?;
+        let modules =
+            modules.iter().map(|module| resolve_path(module)).collect::<io::Result<Vec<_>>>()?;
+        self.send(&Request::ReportUnit(UnitReport {
+            unit: &unit,
+            pid,
+            status,
+            modules: modules.iter().map(AsRef::as_ref).collect(),
+            output,
+        }))
     }
 
     /// Temporary no-op.

@@ -376,7 +376,7 @@ mod tests {
     use vt_subprocess_test::command_for_fn;
 
     use super::*;
-    use crate::ipc::{IpcPath, PathAccess};
+    use crate::ipc::{IpcPath, PathAccess, PidAccess, ProcessCreated, Record};
 
     /// A gibibyte, which clears the table's half of sparse address space
     /// and leaves the rest for payloads. None of it costs real memory
@@ -451,6 +451,11 @@ mod tests {
         for path in paths {
             sender.send(&PathAccess::Read(path));
         }
+        // Windows senders wrap each access with its process id.
+        let created = Record::ProcessCreated(ProcessCreated { parent_pid: 7, child_pid: 8 });
+        let access = Record::Access(PidAccess { pid: 8, access: PathAccess::Write(paths[1]) });
+        sender.send(&created);
+        sender.send(&access);
         drop(sender);
 
         let frames = receiver.close().unwrap();
@@ -458,6 +463,10 @@ mod tests {
         for path in paths {
             let access: PathAccess<'_> = wincode::deserialize_exact(iter.next().unwrap()).unwrap();
             assert!(access == PathAccess::Read(path));
+        }
+        for record in [created, access] {
+            let decoded: Record<'_> = wincode::deserialize_exact(iter.next().unwrap()).unwrap();
+            assert!(decoded == record);
         }
         assert!(iter.next().is_none());
     }

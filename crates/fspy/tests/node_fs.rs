@@ -204,3 +204,50 @@ fn subprocess(runtime: &str) -> anyhow::Result<()> {
     assert_contains(&accesses, current_dir().unwrap().join("hello").as_path(), PathAccess::Read);
     Ok(())
 }
+
+/// A child's accesses carry the child's process id, and the parent records
+/// the child's start, so a runner can split accesses by process tree.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires node"]
+fn subprocess_accesses_carry_the_child_pid() -> anyhow::Result<()> {
+    use fspy::{PidAccess, ProcessCreated, Record};
+
+    let accesses = track_script(
+        "node",
+        "fs.existsSync('parent-only'); \
+         child_process.spawnSync('cmd', ['/c', 'type hello'], { stdio: 'ignore' })",
+        &[],
+    )?;
+    let is_path = |path: &fspy::IpcPath, name: &str| {
+        let expected = current_dir().unwrap().join(name);
+        path.strip_path_prefix(&expected, |stripped| {
+            stripped.is_ok_and(|stripped| stripped.as_os_str().is_empty())
+        })
+    };
+    let pid_of = |name: &str| {
+        accesses.iter_records().find_map(|record| match record {
+            Record::Access(PidAccess { pid, access })
+                if access.paths().any(|path| is_path(path, name)) =>
+            {
+                Some(pid)
+            }
+            _ => None,
+        })
+    };
+    let node_pid = pid_of("parent-only").expect("node's own access is recorded");
+    let cmd_pid = pid_of("hello").expect("the child's access is recorded");
+    assert_ne!(node_pid, cmd_pid);
+    let created: Vec<ProcessCreated> = accesses
+        .iter_records()
+        .filter_map(|record| match record {
+            Record::ProcessCreated(created) => Some(created),
+            Record::Access(_) => None,
+        })
+        .collect();
+    assert!(
+        created.contains(&ProcessCreated { parent_pid: node_pid, child_pid: cmd_pid }),
+        "node started cmd: {created:?}"
+    );
+    Ok(())
+}

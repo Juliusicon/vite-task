@@ -49,8 +49,8 @@ struct TrackingOutcome {
     rebuildable: Rebuildable,
 }
 
-type TrackedEnvValues = BTreeMap<Str, Option<EnvValueHash>>;
-type TrackedEnvQueryValues = BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHash>>;
+pub(super) type TrackedEnvValues = BTreeMap<Str, Option<EnvValueHash>>;
+pub(super) type TrackedEnvQueryValues = BTreeMap<TrackedEnvQuery, BTreeMap<Str, EnvValueHash>>;
 
 /// Decide whether the finished run may be cached, and store it if so.
 ///
@@ -306,7 +306,7 @@ fn observe_fspy(
     }
 }
 
-fn collect_tracked_reports(
+pub(super) fn collect_tracked_reports(
     reports: Option<&Reports>,
     metadata: &CacheMetadata,
 ) -> anyhow::Result<(TrackedEnvValues, TrackedEnvQueryValues)> {
@@ -323,7 +323,7 @@ fn collect_tracked_reports(
 /// Normalize tool-reported absolute paths to cleaned workspace-relative paths.
 /// Paths outside the workspace are dropped — they can't contribute to inputs
 /// or outputs.
-fn normalize_ignored_paths(
+pub(super) fn normalize_ignored_paths(
     paths: &FxHashSet<Arc<AbsolutePath>>,
     workspace_root: &AbsolutePath,
 ) -> FxHashSet<RelativePathBuf> {
@@ -336,7 +336,7 @@ fn normalize_ignored_paths(
 /// Whether `path` is covered by any `ignored` entry. An ignored entry matches
 /// itself (exact file) and everything under it (directory subtree).
 #[cfg(fspy)]
-fn is_ignored(path: &RelativePathBuf, ignored: &FxHashSet<RelativePathBuf>) -> bool {
+pub(super) fn is_ignored(path: &RelativePathBuf, ignored: &FxHashSet<RelativePathBuf>) -> bool {
     if ignored.is_empty() {
         return false;
     }

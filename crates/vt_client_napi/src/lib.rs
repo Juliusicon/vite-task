@@ -32,7 +32,7 @@ use std::{collections::HashMap, ffi::OsStr};
 
 use napi::{Either, Error, Result, bindgen_prelude::Undefined};
 use napi_derive::napi;
-use vt_client::{Client, GetEnvsQuery};
+use vt_client::{Client, GetEnvsQuery, UnitStatus};
 
 /// Options for [`RunnerClient::get_env`] and [`RunnerClient::get_envs`].
 ///
@@ -82,6 +82,29 @@ impl RunnerClient {
     #[napi]
     pub fn disable_cache(&self) -> Result<()> {
         self.client.disable_cache().map_err(|err| err_string(vt_str::format!("{err}")))
+    }
+
+    /// Report one unit of the task, such as one test file. `status` is
+    /// `"passed"`, `"failed"` or `"flaky"`.
+    #[napi]
+    pub fn report_unit(
+        &self,
+        unit: String,
+        pid: u32,
+        status: String,
+        modules: Vec<String>,
+        output: String,
+    ) -> Result<()> {
+        let status = match status.as_str() {
+            "passed" => UnitStatus::Passed,
+            "failed" => UnitStatus::Failed,
+            "flaky" => UnitStatus::Flaky,
+            other => return Err(err_string(vt_str::format!("unknown unit status: {other}"))),
+        };
+        let modules: Vec<&OsStr> = modules.iter().map(OsStr::new).collect();
+        self.client
+            .report_unit(OsStr::new(&unit), pid, status, &modules, output.as_bytes())
+            .map_err(|err| err_string(vt_str::format!("{err}")))
     }
 
     #[napi]

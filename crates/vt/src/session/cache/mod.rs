@@ -101,6 +101,14 @@ impl CacheEntryKey {
     }
 }
 
+/// Cache key of one unit of a task (`cache.units`): the task's key and the
+/// unit's workspace-relative path.
+#[derive(Debug, SchemaWrite, SchemaRead)]
+struct UnitEntryKey {
+    task: CacheEntryKey,
+    unit: RelativePathBuf,
+}
+
 /// Cached execution result for a task.
 ///
 /// Contains the post-run fingerprint (from fspy), captured outputs,
@@ -468,7 +476,7 @@ pub fn split_path(path: &str) -> (Option<&str>, &str) {
 /// its own cache warm across branch switches, and a cache from a different
 /// version is simply ignored (it lives in a directory this build never looks
 /// at) rather than aborting the run. Bumping the version starts a fresh cache.
-const CACHE_SCHEMA_VERSION: u32 = 23;
+const CACHE_SCHEMA_VERSION: u32 = 24;
 
 /// Name of the per-version subdirectory (e.g. `v14`) under the task-cache
 /// directory that holds the database and output archives for the current
@@ -556,6 +564,24 @@ struct Validation {
 }
 
 impl Validation {
+    fn new(
+        cache_metadata: &CacheMetadata,
+        globbed_inputs: &Arc<BTreeMap<RelativePathBuf, u64>>,
+        workspace_root: &Arc<AbsolutePath>,
+        file_check: FileCheck,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            unfiltered_envs: Arc::clone(&cache_metadata.unfiltered_envs),
+            globbed_inputs: Arc::clone(globbed_inputs),
+            // Part of the key, so the same as when the entry was created.
+            input_negative_globs: Arc::new(
+                PathGlobSet::new(&cache_metadata.input_config.negative_globs)?.into_owned(),
+            ),
+            workspace_root: Arc::clone(workspace_root),
+            file_check,
+        })
+    }
+
     /// Validate `cache_value` as [`CacheEntryValue::validate`] does.
     fn validate(&self, cache_value: &CacheEntryValue) -> anyhow::Result<Checked> {
         cache_value.validate(
@@ -591,7 +617,8 @@ impl ExecutionCache {
         // cache is `OnceCell`-initialized).
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS cache_entries (key BLOB PRIMARY KEY, value BLOB);
-             CREATE TABLE IF NOT EXISTS task_fingerprints (key BLOB PRIMARY KEY, value BLOB);",
+             CREATE TABLE IF NOT EXISTS task_fingerprints (key BLOB PRIMARY KEY, value BLOB);
+             CREATE TABLE IF NOT EXISTS unit_entries (key BLOB PRIMARY KEY, value BLOB);",
         )?;
         // Lock is released when lock_file is dropped
         Ok(Self {
@@ -641,16 +668,8 @@ impl ExecutionCache {
         cancel_token: &CancellationToken,
     ) -> anyhow::Result<Option<Result<CacheHit, CacheMiss>>> {
         let cache_key = CacheEntryKey::from_metadata(cache_metadata);
-        let validation = Validation {
-            unfiltered_envs: Arc::clone(&cache_metadata.unfiltered_envs),
-            globbed_inputs: Arc::clone(globbed_inputs),
-            // Part of the key, so the same as when the entry was created.
-            input_negative_globs: Arc::new(
-                PathGlobSet::new(&cache_metadata.input_config.negative_globs)?.into_owned(),
-            ),
-            workspace_root: Arc::clone(workspace_root),
-            file_check,
-        };
+        let validation =
+            Validation::new(cache_metadata, globbed_inputs, workspace_root, file_check)?;
 
         let start = Instant::now();
         let Some(local_lookup) = self
@@ -1077,6 +1096,86 @@ impl ExecutionCache {
             }
         }
         tracing::debug!(source = ?hit.source, elapsed = ?start.elapsed(), "restored the outputs");
+        Ok(())
+    }
+}
+
+// Units (`cache.units`): one local entry per unit, validated like a task's.
+impl ExecutionCache {
+    /// Look up and validate the entry of each of `units`, in order. A unit
+    /// hits when its entry's inputs and envs match as a task's would.
+    /// Returns `None` if `cancel_token` is cancelled while entries are checked.
+    pub async fn lookup_units(
+        &self,
+        cache_metadata: &CacheMetadata,
+        globbed_inputs: &Arc<BTreeMap<RelativePathBuf, u64>>,
+        workspace_root: &Arc<AbsolutePath>,
+        units: &[RelativePathBuf],
+        file_check: FileCheck,
+        cancel_token: &CancellationToken,
+    ) -> anyhow::Result<Option<Vec<Result<CacheEntryValue, CacheMiss>>>> {
+        use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
+
+        let validation =
+            Validation::new(cache_metadata, globbed_inputs, workspace_root, file_check)?;
+        let task = CacheEntryKey::from_metadata(cache_metadata);
+        let mut blobs = Vec::with_capacity(units.len());
+        for unit in units {
+            let key = UnitEntryKey { task: task.clone(), unit: unit.clone() };
+            blobs.push(self.get_value_blob("unit_entries", &key).await?);
+        }
+        let start = Instant::now();
+        let checked = run_off_thread(cancel_token, move || {
+            blobs
+                .into_par_iter()
+                .map(|blob| {
+                    let Some(blob) = blob else {
+                        return Ok(Err(CacheMiss::NotFound));
+                    };
+                    let value: CacheEntryValue = deserialize_cache(&blob)?;
+                    let checked = validation.validate(&value)?;
+                    Ok(if checked.changes.is_empty() {
+                        Ok(value)
+                    } else {
+                        Err(CacheMiss::Changed(Comparison::of_value(&value, checked)))
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
+        })
+        .await;
+        tracing::debug!(units = units.len(), elapsed = ?start.elapsed(), "looked up the units");
+        checked.transpose()
+    }
+
+    /// Store the entry of `unit`, replacing the one it had.
+    pub async fn record_unit(
+        &self,
+        cache_metadata: &CacheMetadata,
+        unit: &RelativePathBuf,
+        value: &CacheEntryValue,
+    ) -> anyhow::Result<()> {
+        let key =
+            UnitEntryKey { task: CacheEntryKey::from_metadata(cache_metadata), unit: unit.clone() };
+        self.upsert("unit_entries", &key, value).await
+    }
+
+    /// Remove the entry of `unit`, so a unit that didn't pass can't hit an
+    /// entry from an earlier run.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "lock guard must be held while executing the prepared statement"
+    )]
+    pub async fn remove_unit(
+        &self,
+        cache_metadata: &CacheMetadata,
+        unit: &RelativePathBuf,
+    ) -> anyhow::Result<()> {
+        let key =
+            UnitEntryKey { task: CacheEntryKey::from_metadata(cache_metadata), unit: unit.clone() };
+        let key_blob = serialize_cache(&key)?;
+        let conn = self.conn.lock().await;
+        let mut delete_stmt = conn.prepare_cached("DELETE FROM unit_entries WHERE key=?")?;
+        delete_stmt.execute([key_blob])?;
         Ok(())
     }
 }

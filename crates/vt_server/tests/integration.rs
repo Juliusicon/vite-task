@@ -11,7 +11,8 @@ use vt_casefold::EnvName;
 use vt_client::{Client, GetEnvsQuery};
 use vt_ipc_shared::{EnvQuery as RawEnvQuery, GetEnvResponse, Request};
 use vt_ipc_str::IpcStr;
-use vt_server::{EnvQuery, Error, Recorder, Reports, ServerHandle, serve};
+use vt_path::AbsolutePath;
+use vt_server::{EnvQuery, Error, Recorder, Reports, ServerHandle, UnitReport, UnitStatus, serve};
 use vt_socket_ipc::Client as RawStream;
 
 fn env_map(pairs: &[(&str, &str)]) -> FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>> {
@@ -120,6 +121,45 @@ fn single_client_fire_and_forget() {
     assert_eq!(inputs, vec![OsStr::new(in_path)]);
     assert_eq!(outputs, vec![OsStr::new(out_path)]);
     assert!(!reports.cache_disabled);
+}
+
+#[test]
+fn report_unit_records_each_unit_in_order() {
+    #[cfg(unix)]
+    let (a, b, module) = ("/repo/a.test.ts", "/repo/b.test.ts", "/repo/src/x.ts");
+    #[cfg(windows)]
+    let (a, b, module) = (r"C:\repo\a.test.ts", r"C:\repo\b.test.ts", r"C:\repo\src\x.ts");
+
+    let reports = run_with_server(env_map(&[]), move |envs| {
+        let client = connect(&envs);
+        client
+            .report_unit(OsStr::new(a), 11, UnitStatus::Passed, &[OsStr::new(module)], b"ok a")
+            .unwrap();
+        client.report_unit(OsStr::new(b), 12, UnitStatus::Failed, &[], b"").unwrap();
+        flush(&client);
+    })
+    .expect("driver returned error");
+
+    let path = |p: &str| Arc::<AbsolutePath>::from(AbsolutePath::new(p).unwrap());
+    assert_eq!(
+        reports.units,
+        vec![
+            UnitReport {
+                unit: path(a),
+                pid: 11,
+                status: UnitStatus::Passed,
+                modules: vec![path(module)],
+                output: b"ok a".to_vec(),
+            },
+            UnitReport {
+                unit: path(b),
+                pid: 12,
+                status: UnitStatus::Failed,
+                modules: vec![],
+                output: vec![],
+            },
+        ]
+    );
 }
 
 #[test]

@@ -10,6 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use vt_casefold::EnvName;
+pub use vt_ipc_shared::UnitStatus;
 use vt_ipc_shared::{
     EnvQuery as IpcEnvQuery, GetEnvResponse, GetEnvsResponse, IPC_ENV_NAME, Request,
 };
@@ -22,6 +23,7 @@ pub trait Handler {
     fn ignore_input(&mut self, path: &Arc<AbsolutePath>);
     fn ignore_output(&mut self, path: &Arc<AbsolutePath>);
     fn disable_cache(&mut self);
+    fn report_unit(&mut self, report: UnitReport);
     fn get_env(&mut self, name: &OsStr, tracked: bool) -> Option<Arc<OsStr>>;
     /// Returns the subset of the env map whose names match `query`.
     ///
@@ -75,9 +77,20 @@ pub struct Recorder {
     cache_disabled: bool,
     tracked_get_env: FxHashMap<EnvName<Arc<OsStr>>, Option<Arc<OsStr>>>,
     tracked_get_envs: FxHashMap<EnvQuery, EnvQueryRecord>,
+    units: Vec<UnitReport>,
     /// The envs `get_env` resolves against. The runner supplies these for the
     /// spawned task; the server never re-reads the live process env.
     envs: Arc<FxHashMap<EnvName<Arc<OsStr>>, Arc<OsStr>>>,
+}
+
+/// A unit's result as a tool reported it, see [`vt_ipc_shared::UnitReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitReport {
+    pub unit: Arc<AbsolutePath>,
+    pub pid: u32,
+    pub status: UnitStatus,
+    pub modules: Vec<Arc<AbsolutePath>>,
+    pub output: Vec<u8>,
 }
 
 /// Owned env query key recorded for tracked `get_envs` calls.
@@ -104,6 +117,8 @@ pub struct Reports {
     pub cache_disabled: bool,
     pub tracked_get_env: FxHashMap<EnvName<Arc<OsStr>>, Option<Arc<OsStr>>>,
     pub tracked_get_envs: FxHashMap<EnvQuery, EnvQueryRecord>,
+    /// Unit results in the order they arrived.
+    pub units: Vec<UnitReport>,
 }
 
 impl Recorder {
@@ -115,6 +130,7 @@ impl Recorder {
             cache_disabled: false,
             tracked_get_env: FxHashMap::default(),
             tracked_get_envs: FxHashMap::default(),
+            units: Vec::new(),
             envs,
         }
     }
@@ -127,6 +143,7 @@ impl Recorder {
             cache_disabled: self.cache_disabled,
             tracked_get_env: self.tracked_get_env,
             tracked_get_envs: self.tracked_get_envs,
+            units: self.units,
         }
     }
 }
@@ -142,6 +159,10 @@ impl Handler for Recorder {
 
     fn disable_cache(&mut self) {
         self.cache_disabled = true;
+    }
+
+    fn report_unit(&mut self, report: UnitReport) {
+        self.units.push(report);
     }
 
     fn get_env(&mut self, name: &OsStr, tracked: bool) -> Option<Arc<OsStr>> {
@@ -353,6 +374,20 @@ async fn handle_client<H: Handler>(mut stream: Stream, handler: &RefCell<H>) -> 
             }
             Request::DisableCache => {
                 handler.borrow_mut().disable_cache();
+            }
+            Request::ReportUnit(report) => {
+                let report = UnitReport {
+                    unit: ipc_str_to_abs_path(report.unit)?,
+                    pid: report.pid,
+                    status: report.status,
+                    modules: report
+                        .modules
+                        .iter()
+                        .map(|module| ipc_str_to_abs_path(module))
+                        .collect::<Result<_, _>>()?,
+                    output: report.output.to_vec(),
+                };
+                handler.borrow_mut().report_unit(report);
             }
             Request::GetEnv { name, tracked } => {
                 let value = handler.borrow_mut().get_env(name.to_cow_os_str().as_ref(), tracked);

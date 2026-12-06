@@ -80,3 +80,36 @@ impl<'a> PathAccess<'a> {
         }
     }
 }
+
+/// What a traced process reports through the channel on Windows.
+///
+/// A file access with the id of the process that made it, or the start of a
+/// child process. The process ids let a runner tell which process tree
+/// touched a path, for example to split one test run into per-file cache
+/// entries.
+///
+/// Unix senders still send bare [`PathAccess`] frames; the receiver gives
+/// those an unknown process id.
+#[derive(SchemaWrite, SchemaRead, Debug, Clone, Copy, PartialEq, Eq)]
+#[wincode(tag_encoding = "u8")]
+pub enum Record<'a> {
+    Access(PidAccess<'a>),
+    /// Sent by the parent once the child exists and before it runs, so every
+    /// access of `child_pid` follows this record in the channel.
+    ProcessCreated(ProcessCreated),
+}
+
+#[derive(SchemaWrite, SchemaRead, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PidAccess<'a> {
+    pub pid: u32,
+    pub access: PathAccess<'a>,
+}
+
+#[derive(SchemaWrite, SchemaRead, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessCreated {
+    pub parent_pid: u32,
+    pub child_pid: u32,
+}
+
+/// The process id a record carries when its sender didn't say.
+pub const UNKNOWN_PID: u32 = 0;

@@ -254,6 +254,14 @@ pub struct EnabledCacheConfig {
     // Parsed but left out of the public types while remote caching is unreleased.
     #[cfg_attr(all(test, not(clippy)), ts(skip))]
     pub remote: Option<bool>,
+
+    /// Files the task reports on one by one, such as its test files, each
+    /// cached on its own: a run starts only the units whose inputs changed
+    /// and stores an entry for each unit that passed. Glob patterns as in
+    /// `input`, without `{auto: true}`; needs automatic input tracking.
+    #[serde(default)]
+    #[cfg_attr(all(test, not(clippy)), ts(inline))]
+    pub units: Option<UserInputsConfig>,
 }
 
 /// Options for user-defined tasks in `vite.config.*`, excluding the command.
@@ -808,6 +816,7 @@ mod tests {
                 input: Some(vec![UserInputEntry::Glob("src/**".into())]),
                 output: Some(vec![UserOutputEntry::Glob("dist/**".into())]),
                 remote: Some(false),
+                units: None,
             })
         );
     }
@@ -1100,7 +1109,7 @@ mod tests {
             (
                 json!({ "command": "echo", "cache": { "outputs": [] } }),
                 "unknown field `outputs`, expected one of `env`, `untrackedEnv`, `input`, \
-                 `output`, `remote`",
+                 `output`, `remote`, `units`",
             ),
             (
                 json!({ "command": "echo", "cache": "yes" }),

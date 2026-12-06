@@ -1,6 +1,6 @@
 use allocator_api2::alloc::Global;
 use fspy_shared::ipc::{
-    PathAccess,
+    PathAccess, Record,
     channel::{FrameReader, Receiver},
 };
 
@@ -60,9 +60,26 @@ impl TryFrom<Receiver<Global>> for ChannelAccesses {
 
 impl ChannelAccesses {
     pub fn iter_path_accesses(&self) -> impl Iterator<Item = PathAccess<'_>> {
+        self.iter_records().filter_map(|record| match record {
+            Record::Access(access) => Some(access.access),
+            Record::ProcessCreated(_) => None,
+        })
+    }
+
+    /// Every record in the order the channel committed them.
+    pub fn iter_records(&self) -> impl Iterator<Item = Record<'_>> {
         self.frames.iter().map(|frame| {
-            wincode::deserialize_exact(frame)
-                .expect("committed frames are complete under the channel protocol")
+            #[cfg(windows)]
+            let record = wincode::deserialize_exact(frame);
+            // Unix senders send bare accesses, without a process id.
+            #[cfg(unix)]
+            let record = wincode::deserialize_exact(frame).map(|access| {
+                Record::Access(fspy_shared::ipc::PidAccess {
+                    pid: fspy_shared::ipc::UNKNOWN_PID,
+                    access,
+                })
+            });
+            record.expect("committed frames are complete under the channel protocol")
         })
     }
 }

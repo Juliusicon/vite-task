@@ -30,9 +30,42 @@ pub const NODE_CLIENT_PATH_ENV_NAME: &str = "VP_RUN_NODE_CLIENT_PATH";
 pub enum Request<'a> {
     IgnoreInput(&'a IpcStr),
     IgnoreOutput(&'a IpcStr),
-    GetEnv { name: &'a IpcStr, tracked: bool },
-    GetEnvs { query: EnvQuery<'a>, tracked: bool },
+    GetEnv {
+        name: &'a IpcStr,
+        tracked: bool,
+    },
+    GetEnvs {
+        query: EnvQuery<'a>,
+        tracked: bool,
+    },
     DisableCache,
+    /// The result of one unit of a task, such as one test file of a test
+    /// run, for the runner to cache each unit on its own. Fire-and-forget.
+    ReportUnit(UnitReport<'a>),
+}
+
+/// See [`Request::ReportUnit`]. Paths are absolute.
+#[derive(Debug, SchemaWrite, SchemaRead)]
+pub struct UnitReport<'a> {
+    /// The unit's file, such as the test file.
+    pub unit: &'a IpcStr,
+    /// The process that ran the unit. Its accesses, and those of the
+    /// processes it started, are the unit's own.
+    pub pid: u32,
+    pub status: UnitStatus,
+    /// The files the unit loaded through the task's main process, which
+    /// reads them on its behalf.
+    pub modules: Vec<&'a IpcStr>,
+    /// What a cache hit of the unit prints.
+    pub output: &'a [u8],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SchemaWrite, SchemaRead)]
+pub enum UnitStatus {
+    Passed,
+    Failed,
+    /// Passed only on a retry.
+    Flaky,
 }
 
 #[derive(Debug, Clone, Copy, SchemaWrite, SchemaRead)]

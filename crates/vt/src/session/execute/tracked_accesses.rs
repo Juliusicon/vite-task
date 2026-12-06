@@ -39,6 +39,15 @@ impl TrackedPathAccesses {
         workspace_root: &AbsolutePath,
         cache_root: &AbsolutePath,
     ) -> Self {
+        Self::from_accesses(raw.iter(), workspace_root, cache_root)
+    }
+
+    /// As [`Self::from_raw`], from some of a run's accesses.
+    pub fn from_accesses<'a>(
+        accesses: impl IntoIterator<Item = PathAccess<'a>>,
+        workspace_root: &AbsolutePath,
+        cache_root: &AbsolutePath,
+    ) -> Self {
         // The task cache, when it's inside the workspace. A cache at the
         // workspace root itself isn't skipped, since that would skip every
         // access.
@@ -51,8 +60,9 @@ impl TrackedPathAccesses {
         let relative_path =
             |path: &IpcPath| tracked_workspace_path(path, workspace_root, cache_root.as_deref());
 
+        let raw = accesses;
         let mut accesses = Self::default();
-        for access in raw.iter() {
+        for access in raw {
             match access {
                 PathAccess::Read(path) => {
                     if let Some(path) = relative_path(path) {
