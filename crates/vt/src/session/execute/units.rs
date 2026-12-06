@@ -500,16 +500,36 @@ fn fingerprint_units(
     Ok(unit_reads
         .iter()
         .map(|reads| PostRunFingerprint {
-            inferred_inputs: all
-                .inferred_inputs
-                .iter()
-                .filter(|(path, _)| reads.contains_key(*path))
-                .map(|(path, input)| (path.clone(), input.clone()))
-                .collect(),
+            inferred_inputs: unit_inputs(&all.inferred_inputs, reads),
             tracked_envs: all.tracked_envs.clone(),
             tracked_env_queries: all.tracked_env_queries.clone(),
         })
         .collect())
+}
+
+/// The inputs of one unit, which read `reads`, out of `all`, the inputs
+/// of every unit of the run fingerprinted together.
+#[cfg(fspy)]
+fn unit_inputs(
+    all: &crate::collections::HashMap<RelativePathBuf, super::fingerprint::InferredInput>,
+    reads: &crate::collections::HashMap<RelativePathBuf, super::fingerprint::PathRead>,
+) -> crate::collections::HashMap<RelativePathBuf, super::fingerprint::InferredInput> {
+    use super::fingerprint::PathFingerprint;
+
+    all.iter()
+        .filter_map(|(path, input)| {
+            let read = reads.get(path)?;
+            let mut input = input.clone();
+            // Another unit listed the folder; this one only opened it, so the
+            // entries aren't this unit's input.
+            if !read.read_dir_entries
+                && matches!(input.fingerprint, PathFingerprint::Folder(Some(_)))
+            {
+                input.fingerprint = PathFingerprint::Folder(None);
+            }
+            Some((path.clone(), input))
+        })
+        .collect()
 }
 
 /// A run's accesses, by whom they count for.
@@ -588,6 +608,16 @@ fn attribute<'r>(records: &[fspy::Record<'r>], unit_pids: &[(usize, u32)]) -> At
         let Record::Access(PidAccess { pid, access }) = *record else {
             continue;
         };
+        if matches!(access, fspy::PathAccess::ReadDir(_)) {
+            let category = if owners.contains_key(&pid) {
+                "unit"
+            } else if servers.contains(&pid) {
+                if index > first_start { "served" } else { "prepared" }
+            } else {
+                "shared"
+            };
+            tracing::trace!(pid, category, ?access, "listed a folder");
+        }
         if let Some(units) = owners.get(&pid) {
             for &unit in units {
                 attribution.units[unit].push(access);
@@ -699,6 +729,38 @@ mod tests {
                 served: vec![],
             }
         );
+    }
+
+    #[test]
+    fn a_folder_another_unit_listed_is_only_opened_for_this_one() {
+        use crate::{
+            collections::HashMap,
+            session::execute::fingerprint::{DirListing, InferredInput, PathFingerprint, PathRead},
+        };
+
+        let folder = RelativePathBuf::new("src").unwrap();
+        let file = RelativePathBuf::new("src/a.ts").unwrap();
+        let listed = PathFingerprint::Folder(Some(DirListing {
+            entries: std::collections::BTreeMap::new(),
+            ignored_entries: std::collections::BTreeSet::new(),
+        }));
+        let input = |fingerprint| InferredInput { fingerprint, may_be_missing: false };
+        let all: HashMap<_, _> = [
+            (folder.clone(), input(listed.clone())),
+            (file, input(PathFingerprint::FileContentHash(1))),
+        ]
+        .into_iter()
+        .collect();
+        let opened: HashMap<_, _> =
+            std::iter::once((folder.clone(), PathRead { read_dir_entries: false })).collect();
+        let listing: HashMap<_, _> =
+            std::iter::once((folder.clone(), PathRead { read_dir_entries: true })).collect();
+
+        let expected: HashMap<_, _> =
+            std::iter::once((folder.clone(), input(PathFingerprint::Folder(None)))).collect();
+        assert_eq!(unit_inputs(&all, &opened), expected);
+        let expected: HashMap<_, _> = std::iter::once((folder, input(listed))).collect();
+        assert_eq!(unit_inputs(&all, &listing), expected);
     }
 
     #[test]

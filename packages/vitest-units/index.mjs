@@ -68,6 +68,15 @@ class UnitsReporter {
 
   onInit(vitest) {
     this.vitest = vitest;
+    // An include of plain file names is the test list already: preset it, so
+    // Vitest doesn't walk the folders. A walk is a listing every file counts
+    // on, and a new file in any of them would rerun every test file.
+    for (const project of vitest.projects) {
+      const include = project.config.include;
+      if (include.length > 0 && include.every((file) => !/[*?[\]{}()!]/.test(file))) {
+        project.testFilesList = include.map((file) => resolve(project.config.dir ?? project.config.root, file));
+      }
+    }
     // Vitest 5 hands every test file's loaded modules to this recorder; it is
     // the same list `experimental.recordDependencies` stores, with the files
     // plugins watch for them. Without it a file reports no modules, and the
