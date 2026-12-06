@@ -79,10 +79,13 @@ class UnitsReporter {
     }
     // Vitest 5 hands every test file's loaded modules to this recorder; it is
     // the same list `experimental.recordDependencies` stores, with the files
-    // plugins watch for them. Without it a file reports no modules, and the
-    // main process's reads count for every file.
+    // plugins watch for them. It is internal: if a Vitest update removes it,
+    // fail loudly, since a file without its module list could miss a module
+    // the main process already read for another file.
     const recorder = vitest.cache?._dependencies;
-    if (recorder === undefined || typeof recorder.record !== 'function') return;
+    if (typeof recorder?.record !== 'function' || typeof recorder.resolveFiles !== 'function') {
+      throw new Error('vitest-units: vitest.cache._dependencies.record is gone, adapt to this Vitest version');
+    }
     const record = recorder.record.bind(recorder);
     recorder.record = (project, filepath, dependencies) => {
       this.modules.set(filepath, recorder.resolveFiles(project, dependencies));
@@ -106,8 +109,11 @@ class UnitsReporter {
       const mark = status === 'failed' ? '×' : '✓';
       const output = `${mark} ${name} (${tests.length} tests) [cached]\n`;
       const pid = testModule.task.meta?.vpUnitPid ?? 0;
-      const modules = (this.modules.get(testModule.moduleId) ?? []).map((m) => resolve(m));
-      client.reportUnit(file, pid, status, modules, output);
+      const modules = this.modules.get(testModule.moduleId);
+      // Without its module list vp cannot know what the file depends on: do
+      // not report it green, so vp does not store it.
+      if (modules === undefined && status !== 'failed') continue;
+      client.reportUnit(file, pid, status, (modules ?? []).map((m) => resolve(m)), output);
     }
   }
 }
