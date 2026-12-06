@@ -361,7 +361,11 @@ pub(super) async fn update(
                 .filter(|(_, result)| result.statuses.contains(&status))
                 .map(|(unit, _)| unit.as_str())
                 .collect();
-            if units.is_empty() { Str::from("none") } else { Str::from(units.join(", ")) }
+            match units.len() {
+                0 => Str::from("none"),
+                count if count <= 10 => Str::from(units.join(", ")),
+                count => vt_str::format!("{count} ({}, …)", units[..10].join(", ")),
+            }
         };
         let unreported = plan.units.len() - plan.hits - results.len();
         let _ = writeln!(
@@ -421,6 +425,7 @@ fn fingerprint_units(
         TrackedPathAccesses::from_accesses(accesses.iter().copied(), workspace_root, cache_root)
     };
     let shared = track(&attribution.shared);
+    let prepared = track(&attribution.prepared);
     let served = track(&attribution.served);
     let own: Vec<TrackedPathAccesses> = attribution.units.iter().map(|a| track(a)).collect();
 
@@ -431,8 +436,10 @@ fn fingerprint_units(
     };
     let mut shared_reads: HashMap<RelativePathBuf, super::fingerprint::PathRead> =
         HashMap::default();
+    let prepared_reads =
+        prepared.path_reads.iter().filter(|(path, _)| !results.contains_key(*path));
     let served_reads = served.path_reads.iter().filter(|(path, _)| !modules.contains(path));
-    for (path, read) in shared.path_reads.iter().chain(served_reads) {
+    for (path, read) in shared.path_reads.iter().chain(prepared_reads).chain(served_reads) {
         if keep(path) {
             shared_reads.entry(path.clone()).or_insert(*read).read_dir_entries |=
                 read.read_dir_entries;
@@ -442,7 +449,7 @@ fn fingerprint_units(
     let mut written = FxHashSet::default();
     let mut rename_targets = FxHashSet::default();
     let mut mkdirs = FxHashSet::default();
-    for tracked in own.iter().chain([&shared, &served]) {
+    for tracked in own.iter().chain([&shared, &prepared, &served]) {
         written.extend(tracked.path_writes.iter().cloned());
         rename_targets.extend(tracked.rename_targets.iter().cloned());
         mkdirs.extend(tracked.mkdirs.iter().cloned());
@@ -514,9 +521,14 @@ struct Attribution<'r> {
     units: Vec<Vec<fspy::PathAccess<'r>>>,
     /// Accesses that count for every unit.
     shared: Vec<fspy::PathAccess<'r>>,
+    /// Accesses of the processes that started units, before the first unit
+    /// started, such as loading the config and collecting the units. Reads
+    /// of a unit's own file among them are that unit's (a test runner reads
+    /// each test file for its settings); the rest count for every unit.
+    prepared: Vec<fspy::PathAccess<'r>>,
     /// Accesses of the processes that started units, after the first unit
-    /// started. Reads of a unit's reported modules among them are that
-    /// unit's; the rest count for every unit.
+    /// started. Reads of a unit's own file or reported modules among them
+    /// are that unit's; the rest count for every unit.
     served: Vec<fspy::PathAccess<'r>>,
 }
 
@@ -580,8 +592,12 @@ fn attribute<'r>(records: &[fspy::Record<'r>], unit_pids: &[(usize, u32)]) -> At
             for &unit in units {
                 attribution.units[unit].push(access);
             }
-        } else if servers.contains(&pid) && index > first_start {
-            attribution.served.push(access);
+        } else if servers.contains(&pid) {
+            if index > first_start {
+                attribution.served.push(access);
+            } else {
+                attribution.prepared.push(access);
+            }
         } else {
             attribution.shared.push(access);
         }
@@ -639,7 +655,8 @@ mod tests {
             attribution,
             Attribution {
                 units: vec![reads(&["fixture-a", "child-of-a"]), reads(&["fixture-b"])],
-                shared: reads(&["config", "unknown"]),
+                shared: reads(&["unknown"]),
+                prepared: reads(&["config"]),
                 served: reads(&["module"]),
             }
         );
@@ -663,6 +680,7 @@ mod tests {
             Attribution {
                 units: vec![vec![], reads(&["fixture-b"])],
                 shared: reads(&["fixture-a", "other"]),
+                prepared: vec![],
                 served: vec![],
             }
         );
@@ -677,6 +695,7 @@ mod tests {
             Attribution {
                 units: vec![vec![]],
                 shared: reads(&["fixture-a", "unix-access"]),
+                prepared: vec![],
                 served: vec![],
             }
         );
@@ -691,6 +710,7 @@ mod tests {
             Attribution {
                 units: vec![reads(&["both"]), reads(&["both"])],
                 shared: vec![],
+                prepared: vec![],
                 served: vec![],
             }
         );

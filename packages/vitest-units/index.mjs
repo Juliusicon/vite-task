@@ -42,6 +42,9 @@ export function withUnits(config) {
       // A fresh process per file: its accesses are that file's alone.
       pool: 'forks',
       isolate: true,
+      // Makes the workers send each file's loaded modules to the main process.
+      cache: true,
+      experimental: { ...test.experimental, recordDependencies: true },
       exclude: [...(test.exclude ?? []), ...skip],
       setupFiles: [...toArray(test.setupFiles), SETUP_FILE],
       reporters: [...(test.reporters === undefined ? ['default'] : toArray(test.reporters)), new UnitsReporter()],

@@ -2,6 +2,7 @@
 // file, so vp can give the file the accesses of that process and its children.
 import { beforeAll } from 'vitest-units-vitest';
 
-beforeAll((_context, file) => {
+// Vitest requires the context argument to be destructured.
+beforeAll(({}, file) => {
   file.meta.vpUnitPid = process.pid;
 });
