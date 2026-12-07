@@ -119,7 +119,15 @@ pub(super) async fn lookup<'a>(
     let globbed_inputs = Arc::new(globbed_inputs);
 
     let looked_up = cache
-        .lookup_units(metadata, &globbed_inputs, workspace_root, &units, file_check, cancel_token)
+        .lookup_units(
+            metadata,
+            &globbed_inputs,
+            workspace_root,
+            &units,
+            run_kind,
+            file_check,
+            cancel_token,
+        )
         .await
         .map_err(lookup_error)?
         .ok_or(Report::Cancelled)?;
@@ -254,12 +262,19 @@ pub(super) async fn update(
         result.output.extend_from_slice(&report.output);
     }
 
-    // Whatever else happened, a unit that didn't pass loses its entry.
-    for (unit, result) in &results {
-        if !result.passed
-            && let Err(err) = cache.remove_unit(metadata, unit).await
+    // Whatever else happened, a unit that didn't pass loses the version that
+    // matches its inputs, if another run stored one meanwhile.
+    let failed: Vec<RelativePathBuf> =
+        results.iter().filter(|(_, result)| !result.passed).map(|(unit, _)| unit.clone()).collect();
+    if !failed.is_empty() {
+        let current = Arc::new(globbed_inputs.clone());
+        match cache
+            .remove_matching_units(metadata, &current, workspace_root, &failed, cancel_token)
+            .await
         {
-            return update_error(err);
+            Ok(Some(())) => {}
+            Ok(None) => return not_updated(CacheNotUpdatedReason::Cancelled),
+            Err(err) => return update_error(err),
         }
     }
     if cancel_token.is_cancelled() {
@@ -340,20 +355,25 @@ pub(super) async fn update(
         };
 
         let stored = entries.len();
-        for ((unit, result), post_run_fingerprint) in passed.iter().zip(entries) {
-            let value = CacheEntryValue {
-                post_run_fingerprint,
-                std_outputs: Arc::from([StdOutput {
-                    kind: OutputKind::StdOut,
-                    content: result.output.clone(),
-                }]),
-                duration,
-                globbed_inputs: globbed_inputs.clone(),
-                output_archive: None,
-            };
-            if let Err(err) = cache.record_unit(metadata, unit, &value).await {
-                return update_error(err);
-            }
+        let values: Vec<(&RelativePathBuf, CacheEntryValue)> = passed
+            .iter()
+            .zip(entries)
+            .map(|((unit, result), post_run_fingerprint)| {
+                let value = CacheEntryValue {
+                    post_run_fingerprint,
+                    std_outputs: Arc::from([StdOutput {
+                        kind: OutputKind::StdOut,
+                        content: result.output.clone(),
+                    }]),
+                    duration,
+                    globbed_inputs: globbed_inputs.clone(),
+                    output_archive: None,
+                };
+                (*unit, value)
+            })
+            .collect();
+        if let Err(err) = cache.record_units(metadata, &values).await {
+            return update_error(err);
         }
         let names = |status: UnitStatus| {
             let units: Vec<&str> = results

@@ -73,9 +73,9 @@ steps = [
 ]
 
 [[e2e]]
-name = "output_globs___old_archive_removed_on_rewrite"
+name = "output_globs___archive_kept_per_input_state"
 comment = """
-When a cached task re-runs (cache miss because an input changed), it writes a new archive and the previous archive file is cleaned up. After two cache-missing runs of the same task the cache directory still contains only one `.tar.zst` archive.
+A task keeps a cached run per state of its inputs, each with its archive. After an input changes and is changed back, the first run hits and its archive is restored. An archive is removed only with its run, when a run with the same inputs replaces it or the oldest is evicted.
 """
 steps = [
   { argv = [
@@ -93,15 +93,28 @@ steps = [
   ], comment = "exactly one archive on disk" },
   { argv = [
     "vtt",
-    "write-file",
+    "replace-file-content",
     "src/main.ts",
+    "initial",
     "changed",
   ], comment = "modify an input so the next run is a cache miss" },
   { argv = [
     "vt",
     "run",
     "build",
-  ], comment = "second run — cache miss, writes archive B and removes A" },
+  ], comment = "second run — cache miss, writes archive B and keeps A" },
+  { argv = [
+    "vtt",
+    "replace-file-content",
+    "src/main.ts",
+    "changed",
+    "initial",
+  ], comment = "change the input back" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "third run — hits the first run, restoring archive A" },
   { argv = [
     "vtt",
     "list-dir",
@@ -109,7 +122,7 @@ steps = [
     "--ext",
     ".tar.zst",
     "--recursive",
-  ], comment = "still exactly one archive — A was cleaned up" },
+  ], comment = "both archives on disk" },
 ]
 
 [[e2e]]

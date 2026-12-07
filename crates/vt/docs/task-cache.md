@@ -286,11 +286,23 @@ conn.pragma_update(None, "synchronous", "NORMAL")?; // Balance speed/safety
 ### Database Schema
 
 ```sql
--- Cache entries keyed by spawn fingerprint + input config
+-- Cache entries keyed by spawn fingerprint + input config. A key keeps up to
+-- 8 green runs, one per state of its inputs, so checkouts at different states
+-- that share the cache don't evict each other. A lookup checks them newest
+-- first; the first that matches hits and becomes the newest. Storing a run
+-- with the same inputs replaces that version; the least recently used beyond
+-- 8 is evicted.
 CREATE TABLE cache_entries (
-    key BLOB PRIMARY KEY,    -- Serialized CacheEntryKey
-    value BLOB               -- Serialized CacheEntryValue
+    key BLOB NOT NULL,             -- Serialized CacheEntryKey
+    inputs_hash INTEGER NOT NULL,  -- Hash of the inputs and envs the value is checked against
+    used INTEGER NOT NULL,         -- Orders a key's versions, newest highest
+    value BLOB NOT NULL,           -- Serialized CacheEntryValue
+    PRIMARY KEY (key, inputs_hash)
 );
+
+-- The same per unit of a task (`cache.units`), keyed by the task's key and the
+-- unit's path. A unit that fails removes the version matching its inputs.
+CREATE TABLE unit_entries (...same columns...);
 
 -- Maps task identity to its cache entry key
 CREATE TABLE task_fingerprints (
@@ -327,7 +339,7 @@ Cache entries are serialized using `bincode` for efficient storage.
 │         ▼                                                    │
 │  2. Query Cache                                              │
 │  ──────────────                                              │
-│    SELECT value FROM cache_entries WHERE key = ?             │
+│    versions of the key in cache_entries, newest first        │
 │         │                                                    │
 │         ▼                                                    │
 │  3. Validate Post-Run Fingerprint                           │
@@ -377,7 +389,7 @@ Cache entries are serialized using `bincode` for efficient storage.
 │         ▼                                                    │
 │  4. Store in Database                                        │
 │  ────────────────────                                        │
-│    INSERT/UPDATE cache_entries + task_fingerprints            │
+│    add version to cache_entries, update task_fingerprints    │
 │                                                              │
 └──────────────────────────────────────────────────────────────┘
 ```
