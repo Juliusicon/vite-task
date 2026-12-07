@@ -1145,7 +1145,8 @@ impl ExecutionCache {
             let archive_path = cache_dir.join(archive_name.as_str());
             if let Err(err) = archive::extract_output_archive(workspace_root, &archive_path) {
                 if hit.source == CacheHitSource::Local {
-                    self.forget(cache_metadata, &hit.value).await?;
+                    let key = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
+                    self.forget(key, &hit.value).await?;
                 }
                 // Best-effort: the file may already be missing.
                 let _ = std::fs::remove_file(archive_path.as_path());
@@ -1172,27 +1173,35 @@ impl ExecutionCache {
         Ok(())
     }
 
-    /// Remove `value`, a version of the task that `cache_metadata` describes,
-    /// so that no run hits it again. A version another process has stored
-    /// since with the same inputs differs in its archive, so it stays. If no
-    /// version of the task is left, its fingerprints go too, so that the next
-    /// lookup finds nothing rather than a changed configuration.
+    /// Remove `value`, a version of the task with the encoded `key`, so that
+    /// no run hits it again. A version another process has stored since with
+    /// the same inputs differs in its archive, so it stays. If no version of
+    /// the task is left, its fingerprints go too, so that the next lookup
+    /// finds nothing rather than a changed configuration.
     #[expect(
         clippy::significant_drop_tightening,
         reason = "lock guard must be held while the transaction runs"
     )]
-    async fn forget(
-        &self,
-        cache_metadata: &CacheMetadata,
-        value: &CacheEntryValue,
-    ) -> anyhow::Result<()> {
-        let key = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
-        let (inputs_hash, value) = (value.inputs_hash()?, serialize_cache(value)?);
+    async fn forget(&self, key: Vec<u8>, value: &CacheEntryValue) -> anyhow::Result<()> {
+        let inputs_hash = value.inputs_hash()?;
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT value FROM cache_entries WHERE key = ?1 AND inputs_hash = ?2",
+                params![key, inputs_hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        // Compared by archive, not by encoding: `inferred_inputs` is a
+        // `HashMap`, which encodes in a different order once decoded.
+        let Some(stored) = stored else { return Ok(()) };
+        if deserialize_cache::<CacheEntryValue>(&stored)?.output_archive != value.output_archive {
+            return Ok(());
+        }
         tx.execute(
-            "DELETE FROM cache_entries WHERE key = ?1 AND inputs_hash = ?2 AND value = ?3",
-            params![key, inputs_hash, value],
+            "DELETE FROM cache_entries WHERE key = ?1 AND inputs_hash = ?2",
+            params![key, inputs_hash],
         )?;
         tx.execute(
             "DELETE FROM task_fingerprints WHERE value = ?1 AND NOT EXISTS (SELECT 1 FROM cache_entries WHERE key = ?1)",
@@ -1867,6 +1876,48 @@ mod tests {
         assert_eq!(removed, Some(()));
         assert_eq!(hit(&cache, &dir, 1).await, None);
         assert_eq!(hit(&cache, &dir, 2).await, Some(2));
+    }
+
+    /// A version whose outputs can't be restored is forgotten as a lookup
+    /// decoded it, whatever order its read files come out in; one stored
+    /// since with the same inputs and another archive stays.
+    #[tokio::test]
+    async fn forgetting_removes_the_version_a_lookup_decoded() {
+        use crate::session::execute::fingerprint::InferredInput;
+
+        let (_tmp, dir) = temp_dir();
+        let cache = ExecutionCache::load_from_path(&dir).unwrap();
+        // Sixteen read files: a decoded `HashMap` lists two in its stored
+        // order only half the time, sixteen practically never.
+        let inferred_inputs = (0..16)
+            .map(|index| {
+                let path =
+                    RelativePathBuf::new(vt_str::format!("src/{index}.ts").as_str()).unwrap();
+                let input = InferredInput {
+                    fingerprint: PathFingerprint::FileContentHash(index),
+                    may_be_missing: false,
+                };
+                (path, input)
+            })
+            .collect();
+        let value = CacheEntryValue {
+            post_run_fingerprint: PostRunFingerprint { inferred_inputs, ..Default::default() },
+            ..green(1)
+        };
+        let inputs_hash = value.inputs_hash().unwrap();
+        let decoded = async || -> CacheEntryValue {
+            let blob = cache.version(TASK_TABLE, KEY, inputs_hash).await.unwrap().unwrap();
+            deserialize_cache(&blob).unwrap()
+        };
+
+        cache.store(TASK_TABLE, &[(KEY.to_vec(), &value)], NOW).await.unwrap();
+        let mut stored_since = decoded().await;
+        stored_since.output_archive = Some(Str::from("since.tar.zst"));
+        cache.forget(KEY.to_vec(), &stored_since).await.unwrap();
+        assert_eq!(cache.versions(TASK_TABLE, KEY).await.unwrap().len(), 1);
+
+        cache.forget(KEY.to_vec(), &decoded().await).await.unwrap();
+        assert_eq!(cache.versions(TASK_TABLE, KEY).await.unwrap(), []);
     }
 
     /// A version that no real run stored or hit for 14 days expires with its
