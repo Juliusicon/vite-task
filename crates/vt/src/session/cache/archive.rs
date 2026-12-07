@@ -87,22 +87,72 @@ pub fn create_output_archive(
 ///
 /// # Errors
 ///
-/// Returns an error if the lock file in `cache_dir` can't be opened or locked.
-pub fn lock_restores(cache_dir: &AbsolutePath, workspace_root: &AbsolutePath) -> io::Result<File> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(restore_lock_path(cache_dir, workspace_root))?;
-    file.lock()?;
-    Ok(file)
+/// Returns an error if a lock file in `cache_dir` can't be opened or locked.
+pub fn lock_restores(
+    cache_dir: &AbsolutePath,
+    workspace_root: &AbsolutePath,
+) -> io::Result<RestoreLock> {
+    let restores = open_lock(&cache_dir.join(RESTORES_LOCK))?;
+    restores.lock_shared()?;
+    let workspace = open_lock(&restore_lock_path(cache_dir, workspace_root))?;
+    workspace.lock()?;
+    Ok(RestoreLock { _workspace: workspace, _restores: restores })
+}
+
+/// The lock [`lock_restores`] takes. Fields drop in order, so the
+/// workspace's lock file is closed before the shared lock goes.
+pub struct RestoreLock {
+    _workspace: File,
+    _restores: File,
+}
+
+/// Held shared by every restore from before it opens its workspace's lock
+/// file until it closes it, and exclusively by [`remove_restore_locks`].
+const RESTORES_LOCK: &str = "restores.lock";
+
+fn open_lock(path: &AbsolutePath) -> io::Result<File> {
+    std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path.as_path())
+}
+
+/// Remove the lock files of the workspaces restored into, one per path
+/// ever used, unless a restore is under way (best-effort).
+///
+/// Removing only a lock file no one holds isn't enough: on Unix a restore
+/// that has opened it but not yet locked it would lock the removed file
+/// while the next creates and locks a new one, and on Windows an open file
+/// can't be removed cleanly. So this removes them only while it holds
+/// [`RESTORES_LOCK`] exclusively, when no restore has one open, and doesn't
+/// wait for it: a later open removes them.
+pub fn remove_restore_locks(cache_dir: &AbsolutePath) {
+    let Ok(restores) = open_lock(&cache_dir.join(RESTORES_LOCK)) else {
+        return;
+    };
+    if restores.try_lock().is_err() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(cache_dir.as_path()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix("restore-")?.strip_suffix(".lock"))
+            .is_some()
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// One lock file per workspace, as worktrees and CI checkouts can share a
-/// cache.
+/// cache. The canonical path names it, so that every spelling of the
+/// workspace's path, through a link, with a `\\?\` prefix or, on Windows, in
+/// another case, takes the same lock.
 fn restore_lock_path(cache_dir: &AbsolutePath, workspace_root: &AbsolutePath) -> AbsolutePathBuf {
-    let hash =
-        twox_hash::XxHash3_64::oneshot(workspace_root.as_path().as_os_str().as_encoded_bytes());
+    let canonical = std::fs::canonicalize(workspace_root.as_path());
+    let root = canonical.as_deref().unwrap_or(workspace_root.as_path());
+    let hash = twox_hash::XxHash3_64::oneshot(root.as_os_str().as_encoded_bytes());
     cache_dir.join(vt_str::format!("restore-{hash:016x}.lock").as_str())
 }
 
@@ -578,7 +628,8 @@ mod tests {
     }
 
     /// A restore removes what earlier restores set aside in the folders it
-    /// writes to, if the process that did is gone; a running one's stays.
+    /// writes to, if the process that did is gone; a running one's stays,
+    /// and so does its own process's.
     #[test]
     fn restoring_removes_what_exited_processes_set_aside() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -589,15 +640,25 @@ mod tests {
         let archive_path = dir.join("output.tar.zst");
         create_output_archive(&dir, &[rel("out/a.js")], &[], &archive_path).unwrap();
 
+        // `sort`, on Unix and Windows, runs until its input ends.
+        let mut running = std::process::Command::new("sort")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         let target = dir.join("target");
         fs::create_dir_all(target.join("out")).unwrap();
         let exited = vt_str::format!("a.js.{}-0.vp-restore", exited_pid());
-        let running = vt_str::format!("b.js.{}-7.vp-restore", std::process::id());
-        for name in [&exited, &running] {
+        let other = vt_str::format!("b.js.{}-3.vp-restore", running.id());
+        let own = vt_str::format!("c.js.{}-7.vp-restore", std::process::id());
+        for name in [&exited, &other, &own] {
             fs::write(target.join("out").join(name.as_str()), "old").unwrap();
         }
-        extract_output_archive(&target, &archive_path).unwrap();
-        assert_eq!(names(&target.join("out")), [Str::from("a.js"), running]);
+        let extracted = extract_output_archive(&target, &archive_path);
+        drop(running.stdin.take());
+        running.wait().unwrap();
+        extracted.unwrap();
+        assert_eq!(names(&target.join("out")), [Str::from("a.js"), other, own]);
     }
 
     /// A failed restore puts back a path the archive wrote twice as it was
@@ -638,19 +699,42 @@ mod tests {
     }
 
     /// Restores into one workspace take turns, so that a failed one can't
-    /// put back a file over what another restored meanwhile; restores into
-    /// another workspace don't wait.
+    /// put back a file over what another restored meanwhile, however its
+    /// path is spelled; restores into another workspace don't wait.
     #[test]
     fn restores_into_one_workspace_take_turns() {
         let tmp = tempfile::TempDir::new().unwrap();
         let cache_dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
-        let (workspace, other) = (cache_dir.join("workspace"), cache_dir.join("other"));
+        let (workspace, other) = (cache_dir.join("Workspace"), cache_dir.join("other"));
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let link = cache_dir.join("link");
+        symlink(workspace.as_path().to_str().unwrap(), &link, true);
+        let mut spellings = vec![link];
+        #[cfg(windows)]
+        {
+            use cow_utils::CowUtils as _;
+            let path = workspace.as_path().to_str().unwrap();
+            spellings.extend(
+                [
+                    path.cow_to_lowercase().into_owned(),
+                    path.cow_to_uppercase().into_owned(),
+                    [r"\\?\", path].concat(),
+                ]
+                .map(|spelling| AbsolutePathBuf::new(spelling.into()).unwrap()),
+            );
+        }
         let lock = lock_restores(&cache_dir, &workspace).unwrap();
-        let held = File::open(restore_lock_path(&cache_dir, &workspace)).unwrap();
-        assert!(matches!(held.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        for spelling in &spellings {
+            let held = File::open(restore_lock_path(&cache_dir, spelling)).unwrap();
+            assert!(
+                matches!(held.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                "{spelling:?}"
+            );
+        }
         drop(lock_restores(&cache_dir, &other).unwrap());
         drop(lock);
-        held.try_lock().unwrap();
+        File::open(restore_lock_path(&cache_dir, &spellings[0])).unwrap().try_lock().unwrap();
     }
 
     /// Extracting recreates empty folders and replaces a file that is there,

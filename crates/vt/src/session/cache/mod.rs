@@ -711,6 +711,7 @@ impl ExecutionCache {
             }
             conn.execute(&index, ())?;
         }
+        archive::remove_restore_locks(path);
         // Lock is released when lock_file is dropped
         Ok(Self {
             conn: Mutex::new(conn),
@@ -2017,6 +2018,30 @@ mod tests {
             &*indexes,
             "CREATE INDEX cache_entries_used_at ON cache_entries (used_at); CREATE INDEX unit_entries_used_at ON unit_entries (used_at)"
         );
+    }
+
+    /// Opening the cache removes the lock files of restores, one per
+    /// workspace path ever restored into, unless a restore is under way.
+    #[test]
+    fn opening_removes_restore_locks_no_restore_holds() {
+        let (_tmp, dir) = temp_dir();
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let restore_locks = || {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter(|entry| {
+                    entry.as_ref().unwrap().file_name().to_str().unwrap().starts_with("restore-")
+                })
+                .count()
+        };
+
+        let lock = archive::lock_restores(&dir, &workspace).unwrap();
+        drop(ExecutionCache::load_from_path(&dir).unwrap());
+        assert_eq!(restore_locks(), 1);
+        drop(lock);
+        drop(ExecutionCache::load_from_path(&dir).unwrap());
+        assert_eq!(restore_locks(), 0);
     }
 
     /// Regression test for vite-plus#1785: two different schema-version
