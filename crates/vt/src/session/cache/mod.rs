@@ -14,12 +14,12 @@ use std::{
     io::Write,
     panic::{self, AssertUnwindSafe},
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 // Re-export display functions for convenience
 pub use display::{format_cache_status_inline, format_change};
-use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension as _, Params, TransactionBehavior, params};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, oneshot};
@@ -158,6 +158,22 @@ const VERSIONS_PER_KEY: usize = 8;
 /// The tables that keep [`VERSIONS_PER_KEY`] runs per key.
 const TASK_TABLE: &str = "cache_entries";
 const UNIT_TABLE: &str = "unit_entries";
+
+/// Seconds without a store or a real run's hit after which a version expires,
+/// with its archive. Eviction by count never removes the keys of tasks that
+/// no one runs any more, such as tasks named after a hash.
+const UNUSED_SECS: i64 = 14 * 24 * 60 * 60;
+
+/// A hit records its use only if the recorded one is at least this many
+/// seconds old, so most hits write nothing.
+const USE_RECORD_SECS: i64 = 24 * 60 * 60;
+
+/// The current time in seconds since the Unix epoch, as `used_at` stores it.
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX))
+}
 
 /// What a lookup found for a key: the first of its versions, newest first,
 /// that matches the execution, or how the newest differs from it.
@@ -664,12 +680,36 @@ impl ExecutionCache {
         //
         // A key keeps a version per `inputs_hash`; `used` orders a key's
         // versions, newest highest. It comes before `value`, so ordering
-        // doesn't read the values.
+        // doesn't read the values. `used_at` is when a version was last
+        // stored or hit, in Unix seconds, indexed so that finding the
+        // expired versions of all keys reads only the index.
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS cache_entries (key BLOB NOT NULL, inputs_hash INTEGER NOT NULL, used INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY (key, inputs_hash));
+            "CREATE TABLE IF NOT EXISTS cache_entries (key BLOB NOT NULL, inputs_hash INTEGER NOT NULL, used INTEGER NOT NULL, value BLOB NOT NULL, used_at INTEGER, PRIMARY KEY (key, inputs_hash));
              CREATE TABLE IF NOT EXISTS task_fingerprints (key BLOB PRIMARY KEY, value BLOB);
-             CREATE TABLE IF NOT EXISTS unit_entries (key BLOB NOT NULL, inputs_hash INTEGER NOT NULL, used INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY (key, inputs_hash));",
+             CREATE TABLE IF NOT EXISTS unit_entries (key BLOB NOT NULL, inputs_hash INTEGER NOT NULL, used INTEGER NOT NULL, value BLOB NOT NULL, used_at INTEGER, PRIMARY KEY (key, inputs_hash));",
         )?;
+        // The databases of 1.6.0-units.3 lack `used_at`. Their versions, and
+        // those that build still stores, get NULL, which the next store sets
+        // to its time (see `store`).
+        for table in [TASK_TABLE, UNIT_TABLE] {
+            let has_used_at: bool = conn.query_one(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = 'used_at')",
+                [table],
+                |row| row.get(0),
+            )?;
+            #[expect(
+                clippy::disallowed_macros,
+                reason = "SQL query string for rusqlite requires String"
+            )]
+            let (add_column, index) = (
+                format!("ALTER TABLE {table} ADD COLUMN used_at INTEGER"),
+                format!("CREATE INDEX IF NOT EXISTS {table}_used_at ON {table} (used_at)"),
+            );
+            if !has_used_at {
+                conn.execute(&add_column, ())?;
+            }
+            conn.execute(&index, ())?;
+        }
         // Lock is released when lock_file is dropped
         Ok(Self {
             conn: Mutex::new(conn),
@@ -806,7 +846,15 @@ impl ExecutionCache {
             Self::describe(file_check, &key, value, CacheHitSource::Local, &dir)
         });
         let Some(mut found) = self
-            .find(TASK_TABLE, vec![key_blob], validation, describe, run_kind, cancel_token)
+            .find(
+                TASK_TABLE,
+                vec![key_blob],
+                validation,
+                describe,
+                run_kind,
+                unix_now(),
+                cancel_token,
+            )
             .await?
         else {
             return Ok(None);
@@ -1000,23 +1048,15 @@ impl ExecutionCache {
         Some(Arc::new(BaselineDetails { envs, inputs, outputs }))
     }
 
-    /// Record an entry locally, as the newest version under `cache_key`.
-    ///
-    /// The archive files in `cache_dir` of the versions this replaces or
-    /// evicts are removed (best-effort) so they don't accumulate on disk.
+    /// Record an entry locally, as the newest version under `cache_key`, as
+    /// [`Self::store`] does.
     async fn record(
         &self,
         cache_key: &CacheEntryKey,
         execution_cache_key: &ExecutionCacheKey,
         cache_value: &CacheEntryValue,
-        cache_dir: &AbsolutePath,
     ) -> anyhow::Result<()> {
-        let removed = self.store(TASK_TABLE, &[(serialize_cache(cache_key)?, cache_value)]).await?;
-        for archive in removed {
-            // Best-effort cleanup: a missing file (e.g. after a crash or manual
-            // cache clear) is fine, so we ignore the error.
-            let _ = std::fs::remove_file(cache_dir.join(archive.as_str()).as_path());
-        }
+        self.store(TASK_TABLE, &[(serialize_cache(cache_key)?, cache_value)], unix_now()).await?;
         self.upsert_task_fingerprint(execution_cache_key, cache_key).await?;
         Ok(())
     }
@@ -1041,7 +1081,7 @@ impl ExecutionCache {
         let cache_key = CacheEntryKey::from_metadata(cache_metadata);
 
         let start = Instant::now();
-        self.record(&cache_key, execution_cache_key, &cache_value, cache_dir).await?;
+        self.record(&cache_key, execution_cache_key, &cache_value).await?;
         tracing::debug!(elapsed = ?start.elapsed(), "recorded the cache entry locally");
 
         let upload_error = Arc::new(OnceLock::new());
@@ -1117,9 +1157,8 @@ impl ExecutionCache {
 
         if hit.source == CacheHitSource::Remote {
             let cache_key = CacheEntryKey::from_metadata(cache_metadata);
-            if let Err(err) = self
-                .record(&cache_key, &cache_metadata.execution_cache_key, &hit.value, cache_dir)
-                .await
+            if let Err(err) =
+                self.record(&cache_key, &cache_metadata.execution_cache_key, &hit.value).await
             {
                 // The outputs are restored, so the task still succeeds. The
                 // next run fetches the entry from the remote cache again.
@@ -1167,8 +1206,9 @@ impl ExecutionCache {
         let keys = Self::unit_keys(cache_metadata, units)?;
         let start = Instant::now();
         let describe: Describe = Arc::new(|_| None);
-        let Some(found) =
-            self.find(UNIT_TABLE, keys, &validation, describe, run_kind, cancel_token).await?
+        let Some(found) = self
+            .find(UNIT_TABLE, keys, &validation, describe, run_kind, unix_now(), cancel_token)
+            .await?
         else {
             return Ok(None);
         };
@@ -1194,8 +1234,7 @@ impl ExecutionCache {
         let keys = Self::unit_keys(cache_metadata, entries.iter().map(|(unit, _)| *unit))?;
         let rows: Vec<(Vec<u8>, &CacheEntryValue)> =
             keys.into_iter().zip(entries.iter().map(|(_, value)| value)).collect();
-        // Unit entries have no archives, so none is removed.
-        self.store(UNIT_TABLE, &rows).await?;
+        self.store(UNIT_TABLE, &rows, unix_now()).await?;
         Ok(())
     }
 
@@ -1226,22 +1265,25 @@ impl ExecutionCache {
 // Versions: each key of `cache_entries` and `unit_entries` keeps up to
 // `VERSIONS_PER_KEY` runs, one per state of its inputs.
 impl ExecutionCache {
-    /// The `inputs_hash` of each version of `key` in `table`, newest first.
+    /// The `inputs_hash` and `used_at` of each version of `key` in `table`,
+    /// newest first.
     #[expect(
         clippy::significant_drop_tightening,
         reason = "lock guard cannot be dropped earlier because prepared statement borrows connection"
     )]
-    async fn versions(&self, table: &str, key: &[u8]) -> anyhow::Result<Vec<i64>> {
+    async fn versions(&self, table: &str, key: &[u8]) -> anyhow::Result<Vec<(i64, Option<i64>)>> {
         let conn = self.conn.lock().await;
         #[expect(
             clippy::disallowed_macros,
             reason = "SQL query string for rusqlite requires String"
         )]
         let mut select = conn.prepare_cached(&format!(
-            "SELECT inputs_hash FROM {table} WHERE key = ?1 ORDER BY used DESC"
+            "SELECT inputs_hash, used_at FROM {table} WHERE key = ?1 ORDER BY used DESC"
         ))?;
-        let hashes = select.query_map([key], |row| row.get(0))?.collect::<Result<_, _>>()?;
-        Ok(hashes)
+        let versions = select
+            .query_map([key], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(versions)
     }
 
     /// The encoded value of one version, or `None` if another process has
@@ -1272,8 +1314,10 @@ impl ExecutionCache {
     /// checked a round at a time, every key's next version in one round on
     /// rayon's pool, so only one value per key is decoded at once. `describe`
     /// is called for a hit and for the newest version of a miss. A real run
-    /// makes each version that hits the newest of its key. Returns `None` if
+    /// makes each version that hits the newest of its key, and records `now`
+    /// as its use if the recorded one is a day old. Returns `None` if
     /// `cancel_token` is cancelled while they're checked.
+    #[expect(clippy::too_many_arguments, reason = "each argument is part of one lookup")]
     async fn find(
         &self,
         table: &str,
@@ -1281,6 +1325,7 @@ impl ExecutionCache {
         validation: &Validation,
         describe: Describe,
         run_kind: RunKind,
+        now: i64,
         cancel_token: &CancellationToken,
     ) -> anyhow::Result<Option<Vec<Lookup>>> {
         use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
@@ -1291,14 +1336,14 @@ impl ExecutionCache {
         }
         let mut found: Vec<Lookup> = keys.iter().map(|_| Lookup::NotFound).collect();
         let mut open: Vec<usize> = (0..keys.len()).collect();
-        let mut older_hits = Vec::new();
+        let mut used = Vec::new();
         for round in 0..VERSIONS_PER_KEY {
             let mut batch = Vec::new();
             for &index in &open {
-                if let Some(&inputs_hash) = versions[index].get(round)
+                if let Some(&(inputs_hash, used_at)) = versions[index].get(round)
                     && let Some(blob) = self.version(table, &keys[index], inputs_hash).await?
                 {
-                    batch.push((index, inputs_hash, blob));
+                    batch.push((index, inputs_hash, used_at, blob));
                 }
             }
             if batch.is_empty() {
@@ -1308,7 +1353,7 @@ impl ExecutionCache {
             let Some(checked) = run_off_thread(cancel_token, move || {
                 batch
                     .into_par_iter()
-                    .map(|(index, inputs_hash, blob)| {
+                    .map(|(index, inputs_hash, used_at, blob)| {
                         let value: CacheEntryValue = deserialize_cache(&blob)?;
                         let checked = validation.validate(&value)?;
                         let baseline = if checked.changes.is_empty() || round == 0 {
@@ -1316,7 +1361,7 @@ impl ExecutionCache {
                         } else {
                             None
                         };
-                        anyhow::Ok((index, inputs_hash, value, checked, baseline))
+                        anyhow::Ok((index, inputs_hash, used_at, value, checked, baseline))
                     })
                     .collect::<anyhow::Result<Vec<_>>>()
             })
@@ -1325,11 +1370,11 @@ impl ExecutionCache {
                 return Ok(None);
             };
             open.clear();
-            for (index, inputs_hash, value, checked, baseline) in checked? {
+            for (index, inputs_hash, used_at, value, checked, baseline) in checked? {
                 if checked.changes.is_empty() {
                     found[index] = Lookup::Hit { value, baseline };
-                    if round > 0 {
-                        older_hits.push((keys[index].clone(), inputs_hash));
+                    if round > 0 || used_at.is_none_or(|used_at| now - used_at >= USE_RECORD_SECS) {
+                        used.push((keys[index].clone(), inputs_hash, now));
                     }
                     continue;
                 }
@@ -1341,7 +1386,7 @@ impl ExecutionCache {
             }
         }
         if run_kind == RunKind::Real {
-            self.touch(table, &older_hits).await?;
+            self.touch(table, used).await?;
         }
         Ok(Some(found))
     }
@@ -1358,7 +1403,7 @@ impl ExecutionCache {
     ) -> anyhow::Result<Option<()>> {
         let mut matching = Vec::new();
         for key in keys {
-            for inputs_hash in self.versions(table, &key).await? {
+            for (inputs_hash, _) in self.versions(table, &key).await? {
                 let Some(blob) = self.version(table, &key, inputs_hash).await? else {
                     continue;
                 };
@@ -1380,29 +1425,30 @@ impl ExecutionCache {
             reason = "SQL query string for rusqlite requires String"
         )]
         let delete = format!("DELETE FROM {table} WHERE key = ?1 AND inputs_hash = ?2");
-        self.execute_each(&delete, &matching).await?;
+        self.execute_each(&delete, matching).await?;
         Ok(Some(()))
     }
 
-    /// Make each of `versions`, `(key, inputs_hash)` in `table`, the newest
-    /// of its key, so the versions in use are the last to be evicted.
-    async fn touch(&self, table: &str, versions: &[(Vec<u8>, i64)]) -> anyhow::Result<()> {
+    /// Make each of `versions`, `(key, inputs_hash, now)` in `table`, the
+    /// newest of its key, used at `now`, so the versions in use are the last
+    /// to be evicted or to expire.
+    async fn touch(&self, table: &str, versions: Vec<(Vec<u8>, i64, i64)>) -> anyhow::Result<()> {
         #[expect(
             clippy::disallowed_macros,
             reason = "SQL query string for rusqlite requires String"
         )]
         let update = format!(
-            "UPDATE {table} SET used = (SELECT MAX(used) + 1 FROM {table} WHERE key = ?1) WHERE key = ?1 AND inputs_hash = ?2"
+            "UPDATE {table} SET used = (SELECT MAX(used) + 1 FROM {table} WHERE key = ?1), used_at = ?3 WHERE key = ?1 AND inputs_hash = ?2"
         );
         self.execute_each(&update, versions).await
     }
 
-    /// Run `sql` with each of `rows` as `(?1, ?2)`, in one transaction.
+    /// Run `sql` with each of `rows` as its parameters, in one transaction.
     #[expect(
         clippy::significant_drop_tightening,
         reason = "lock guard must be held while the transaction runs"
     )]
-    async fn execute_each(&self, sql: &str, rows: &[(Vec<u8>, i64)]) -> anyhow::Result<()> {
+    async fn execute_each(&self, sql: &str, rows: Vec<impl Params>) -> anyhow::Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -1410,18 +1456,22 @@ impl ExecutionCache {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut statement = tx.prepare_cached(sql)?;
-            for (key, inputs_hash) in rows {
-                statement.execute(params![key, inputs_hash])?;
+            for row in rows {
+                statement.execute(row)?;
             }
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// Store each value as the newest version of its key in `table`, in one
-    /// transaction. A version with the same inputs is replaced, and the
-    /// oldest beyond [`VERSIONS_PER_KEY`] are evicted. Returns the output
-    /// archives of the versions removed, except those a stored value uses.
+    /// Store each value as the newest version of its key in `table`, used at
+    /// `now`, in one transaction. A version with the same inputs is
+    /// replaced, and the oldest beyond [`VERSIONS_PER_KEY`] are evicted.
+    /// Versions of any key in either table unused for [`UNUSED_SECS`]
+    /// expire, and the task fingerprints that only point to expired keys go
+    /// with them. The output archives of the versions removed, except those
+    /// a stored value uses, are deleted from the cache folder (best-effort)
+    /// and returned.
     #[expect(
         clippy::significant_drop_tightening,
         reason = "lock guard must be held while the transaction runs"
@@ -1430,6 +1480,7 @@ impl ExecutionCache {
         &self,
         table: &str,
         entries: &[(Vec<u8>, &CacheEntryValue)],
+        now: i64,
     ) -> anyhow::Result<Vec<Str>> {
         let rows = entries
             .iter()
@@ -1440,6 +1491,7 @@ impl ExecutionCache {
         // Taking the write lock up front makes a concurrent writer wait for
         // it (rusqlite's busy timeout) instead of failing on an upgrade.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut gone: Vec<Vec<u8>> = Vec::new();
         {
             #[expect(
                 clippy::disallowed_macros,
@@ -1453,7 +1505,7 @@ impl ExecutionCache {
                 reason = "SQL query string for rusqlite requires String"
             )]
             let mut insert = tx.prepare_cached(&format!(
-                "INSERT INTO {table} (key, inputs_hash, used, value) VALUES (?1, ?2, (SELECT COALESCE(MAX(used), 0) + 1 FROM {table} WHERE key = ?1), ?3)"
+                "INSERT INTO {table} (key, inputs_hash, used, used_at, value) VALUES (?1, ?2, (SELECT COALESCE(MAX(used), 0) + 1 FROM {table} WHERE key = ?1), ?3, ?4)"
             ))?;
             #[expect(
                 clippy::disallowed_macros,
@@ -1463,23 +1515,53 @@ impl ExecutionCache {
                 "DELETE FROM {table} WHERE key = ?1 AND inputs_hash NOT IN (SELECT inputs_hash FROM {table} WHERE key = ?1 ORDER BY used DESC LIMIT {VERSIONS_PER_KEY}) RETURNING value"
             ))?;
             for (key, inputs_hash, value) in &rows {
-                let mut gone: Vec<Vec<u8>> = replace
-                    .query_map(params![key, inputs_hash], |row| row.get(0))?
-                    .collect::<Result<_, _>>()?;
-                insert.execute(params![key, inputs_hash, value])?;
-                gone.extend(
-                    evict.query_map([key], |row| row.get(0))?.collect::<Result<Vec<_>, _>>()?,
-                );
-                for blob in gone {
-                    let old: CacheEntryValue = deserialize_cache(&blob)?;
-                    removed.extend(old.output_archive);
+                for blob in replace.query_map(params![key, inputs_hash], |row| row.get(0))? {
+                    gone.push(blob?);
                 }
+                insert.execute(params![key, inputs_hash, now, value])?;
+                for blob in evict.query_map([key], |row| row.get(0))? {
+                    gone.push(blob?);
+                }
+            }
+            let mut tasks_expired = false;
+            for expiring in [TASK_TABLE, UNIT_TABLE] {
+                #[expect(
+                    clippy::disallowed_macros,
+                    reason = "SQL query string for rusqlite requires String"
+                )]
+                let (stamp, expire) = (
+                    format!("UPDATE {expiring} SET used_at = ?1 WHERE used_at IS NULL"),
+                    format!("DELETE FROM {expiring} WHERE used_at < ?1 RETURNING value"),
+                );
+                tx.prepare_cached(&stamp)?.execute([now])?;
+                let before = gone.len();
+                for blob in
+                    tx.prepare_cached(&expire)?.query_map([now - UNUSED_SECS], |row| row.get(0))?
+                {
+                    gone.push(blob?);
+                }
+                tasks_expired |= expiring == TASK_TABLE && gone.len() > before;
+            }
+            if tasks_expired {
+                tx.prepare_cached(
+                    "DELETE FROM task_fingerprints WHERE value NOT IN (SELECT key FROM cache_entries)",
+                )?
+                .execute(())?;
             }
         }
         tx.commit()?;
+        for blob in gone {
+            let old: CacheEntryValue = deserialize_cache(&blob)?;
+            removed.extend(old.output_archive);
+        }
         removed.retain(|archive| {
             entries.iter().all(|(_, value)| value.output_archive.as_ref() != Some(archive))
         });
+        for archive in &removed {
+            // Best-effort: a missing file, after a crash or a manual cache
+            // clear, is fine.
+            let _ = std::fs::remove_file(self.dir.join(archive.as_str()).as_path());
+        }
         Ok(removed)
     }
 }
@@ -1649,13 +1731,29 @@ mod tests {
         }
     }
 
+    /// The time the tests run at, in Unix seconds, unless they say otherwise.
+    const NOW: i64 = 1_800_000_000;
+    const DAY: i64 = 24 * 60 * 60;
+
     /// Store a green run of `KEY` at `content`, returning the archives removed.
     async fn store(cache: &ExecutionCache, content: u64) -> Vec<Str> {
-        cache.store(UNIT_TABLE, &[(KEY.to_vec(), &green(content))]).await.unwrap()
+        cache.store(UNIT_TABLE, &[(KEY.to_vec(), &green(content))], NOW).await.unwrap()
     }
 
     /// The content hash of the version a real run at `content` hits, if any.
     async fn hit(cache: &ExecutionCache, dir: &AbsolutePathBuf, content: u64) -> Option<u64> {
+        hit_at(cache, dir, content, RunKind::Real, NOW).await
+    }
+
+    /// The content hash of the version a `run_kind` run at `content` hits at
+    /// `now`, if any.
+    async fn hit_at(
+        cache: &ExecutionCache,
+        dir: &AbsolutePathBuf,
+        content: u64,
+        run_kind: RunKind,
+        now: i64,
+    ) -> Option<u64> {
         let describe: Describe = Arc::new(|_| None);
         let found = cache
             .find(
@@ -1663,7 +1761,8 @@ mod tests {
                 vec![KEY.to_vec()],
                 &checkout(dir, content),
                 describe,
-                RunKind::Real,
+                run_kind,
+                now,
                 &CancellationToken::new(),
             )
             .await
@@ -1693,7 +1792,7 @@ mod tests {
 
         let mut same = green(1);
         same.output_archive = Some(Str::from("again.tar.zst"));
-        let removed = cache.store(UNIT_TABLE, &[(KEY.to_vec(), &same)]).await.unwrap();
+        let removed = cache.store(UNIT_TABLE, &[(KEY.to_vec(), &same)], NOW).await.unwrap();
         assert_eq!(removed, [Str::from("1.tar.zst")]);
         assert_eq!(cache.versions(UNIT_TABLE, KEY).await.unwrap().len(), 2);
     }
@@ -1736,25 +1835,68 @@ mod tests {
         assert_eq!(hit(&cache, &dir, 1).await, None);
         assert_eq!(hit(&cache, &dir, 2).await, Some(2));
     }
+
+    /// A version that no real run stored or hit for 14 days expires with its
+    /// archive when any key of either table is stored; one hit since stays.
+    /// A dry run's hit isn't a use.
+    #[tokio::test]
+    async fn unused_versions_expire_with_their_archives() {
+        let (_tmp, dir) = temp_dir();
+        let cache = ExecutionCache::load_from_path(&dir).unwrap();
+        let archive = |content: u64| dir.join(vt_str::format!("{content}.tar.zst").as_str());
+        for content in [1, 2] {
+            std::fs::write(archive(content).as_path(), b"").unwrap();
+            store(&cache, content).await;
+        }
+        assert_eq!(hit_at(&cache, &dir, 1, RunKind::Dry, NOW + 10 * DAY).await, Some(1));
+        assert_eq!(hit_at(&cache, &dir, 2, RunKind::Real, NOW + 10 * DAY).await, Some(2));
+
+        let other = CacheEntryValue { output_archive: None, ..green(3) };
+        let removed =
+            cache.store(TASK_TABLE, &[(b"other".to_vec(), &other)], NOW + 15 * DAY).await.unwrap();
+        assert_eq!(removed, [Str::from("1.tar.zst")]);
+        assert!(!archive(1).as_path().exists());
+        assert!(archive(2).as_path().exists());
+        assert_eq!(hit(&cache, &dir, 1).await, None);
+        assert_eq!(hit(&cache, &dir, 2).await, Some(2));
+
+        // A task fingerprint goes when the key it points to expires.
+        let db = open_raw(&dir.join("cache.db"));
+        db.execute("INSERT INTO task_fingerprints (key, value) VALUES (X'01', ?1)", [b"other"])
+            .unwrap();
+        cache.store(UNIT_TABLE, &[(b"next".to_vec(), &other)], NOW + 30 * DAY).await.unwrap();
+        let fingerprints: u32 =
+            db.query_one("SELECT COUNT(*) FROM task_fingerprints", (), |r| r.get(0)).unwrap();
+        assert_eq!(fingerprints, 0);
+    }
+
     /// Reopening the same cache directory keeps existing entries: the tables are
     /// created with `IF NOT EXISTS`, so a second open never wipes the database.
+    /// A database of 1.6.0-units.3, without `used_at`, gains the column.
     #[test]
     fn reopening_preserves_existing_entries() {
         let (_tmp, dir) = temp_dir();
-
-        drop(ExecutionCache::load_from_path(&dir).unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
         {
             let conn = open_raw(&dir.join("cache.db"));
+            conn.execute(
+                "CREATE TABLE cache_entries (key BLOB NOT NULL, inputs_hash INTEGER NOT NULL, used INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY (key, inputs_hash))",
+                (),
+            )
+            .unwrap();
             conn.execute(INSERT_ROW, ()).unwrap();
         }
 
         // Reopening must not recreate or clear the tables.
         drop(ExecutionCache::load_from_path(&dir).unwrap());
+        drop(ExecutionCache::load_from_path(&dir).unwrap());
 
-        let count: u32 = open_raw(&dir.join("cache.db"))
-            .query_one("SELECT COUNT(*) FROM cache_entries", (), |r| r.get(0))
+        let (count, used_at): (u32, Option<i64>) = open_raw(&dir.join("cache.db"))
+            .query_one("SELECT COUNT(*), MAX(used_at) FROM cache_entries", (), |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!((count, used_at), (1, None));
     }
 
     /// Regression test for vite-plus#1785: two different schema-version
