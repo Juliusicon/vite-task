@@ -6,6 +6,7 @@ use std::{
     path::{Component, Components},
 };
 
+use rustc_hash::FxHashSet;
 use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
 use vt_str::Str;
 
@@ -17,7 +18,8 @@ use vt_str::Str;
 /// dangling link round-trips as the task left it. A folder is stored without
 /// its contents, so that extracting recreates it even when nothing is in it.
 /// Paths that no longer exist are silently skipped (the task may delete
-/// temporary files during execution).
+/// temporary files during execution), and so are files a restore set aside,
+/// which a crash can leave, so that they don't travel to other checkouts.
 ///
 /// # Errors
 ///
@@ -47,6 +49,9 @@ pub fn create_output_archive(
     }
 
     for rel_path in output_files {
+        if rel_path.as_str().rsplit('/').next().and_then(set_aside_by).is_some() {
+            continue;
+        }
         let abs_path = workspace_root.join(rel_path);
         // Skip files that no longer exist (task may delete temp files between
         // glob walk and archiving). Any other error is propagated.
@@ -75,6 +80,32 @@ pub fn create_output_archive(
     Ok(())
 }
 
+/// Wait for and take the lock on restoring into `workspace_root`, held until
+/// the returned file is dropped. Restores into one workspace take turns,
+/// across processes too, so that a failed one, which puts back the files it
+/// replaced, can't put one back over a file another restored meanwhile.
+///
+/// # Errors
+///
+/// Returns an error if the lock file in `cache_dir` can't be opened or locked.
+pub fn lock_restores(cache_dir: &AbsolutePath, workspace_root: &AbsolutePath) -> io::Result<File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(restore_lock_path(cache_dir, workspace_root))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// One lock file per workspace, as worktrees and CI checkouts can share a
+/// cache.
+fn restore_lock_path(cache_dir: &AbsolutePath, workspace_root: &AbsolutePath) -> AbsolutePathBuf {
+    let hash =
+        twox_hash::XxHash3_64::oneshot(workspace_root.as_path().as_os_str().as_encoded_bytes());
+    cache_dir.join(vt_str::format!("restore-{hash:016x}.lock").as_str())
+}
+
 /// The size of the file at `path`, such as an archive, or `None` if it can't
 /// be read. Only for logging.
 pub fn file_size(path: &AbsolutePath) -> Option<u64> {
@@ -89,7 +120,7 @@ pub fn file_size(path: &AbsolutePath) -> Option<u64> {
 /// the workspace is left as it was: the files and links it wrote are removed
 /// and the ones it replaced are put back, so that no task finds a partial set
 /// of its outputs, such as a `.tsbuildinfo` without the files it describes.
-/// Folders it created stay.
+/// Folders it created stay. Hold [`lock_restores`] while extracting.
 ///
 /// # Errors
 ///
@@ -169,31 +200,41 @@ fn destination(root: &AbsolutePath, components: Components<'_>) -> Option<Absolu
 }
 
 /// The files and links an extraction writes, and those it replaces, set
-/// aside until it is done.
+/// aside as `<name>.<pid>-<n>.vp-restore` until it is done.
 #[derive(Default)]
 struct Restored {
-    written: Vec<AbsolutePathBuf>,
-    /// Each replaced path, with where it was set aside, in order.
+    written: FxHashSet<AbsolutePathBuf>,
+    /// Each replaced path, with where it was set aside.
     set_aside: Vec<(AbsolutePathBuf, AbsolutePathBuf)>,
+    /// The folders cleared of what exited processes set aside.
+    swept: FxHashSet<AbsolutePathBuf>,
 }
 
 impl Restored {
     /// Note that `path` is about to be written, first setting aside the file
-    /// or link there, so that a failed extraction can put it back.
+    /// or link there, so that a failed extraction can put it back. A path
+    /// written before keeps what was set aside the first time, as it was
+    /// before the extraction.
     fn add(&mut self, root: &AbsolutePath, path: AbsolutePathBuf) -> io::Result<()> {
-        if file_or_link_in(root, &path).is_some()
-            && let (Some(parent), Some(name)) = (path.parent(), path.as_path().file_name())
-        {
-            let mut aside = name.to_os_string();
-            aside.push(
-                vt_str::format!(".{}-{}.vp-restore", std::process::id(), self.set_aside.len())
-                    .as_str(),
-            );
-            let aside = parent.join(aside);
-            std::fs::rename(path.as_path(), aside.as_path())?;
-            self.set_aside.push((path.clone(), aside));
+        if self.written.contains(&path) {
+            return Ok(());
         }
-        self.written.push(path);
+        if let (Some(parent), Some(name)) = (path.parent(), path.as_path().file_name()) {
+            if self.swept.insert(parent.to_absolute_path_buf()) {
+                sweep_set_aside(root, parent);
+            }
+            if file_or_link_in(root, &path).is_some() {
+                let mut aside = name.to_os_string();
+                aside.push(
+                    vt_str::format!(".{}-{}.vp-restore", std::process::id(), self.set_aside.len())
+                        .as_str(),
+                );
+                let aside = parent.join(aside);
+                std::fs::rename(path.as_path(), aside.as_path())?;
+                self.set_aside.push((path.clone(), aside));
+            }
+        }
+        self.written.insert(path);
         Ok(())
     }
 
@@ -209,11 +250,70 @@ impl Restored {
         for path in &self.written {
             remove_file_or_link(root, path);
         }
-        // Newest first, so a path the archive wrote twice ends as it began.
-        for (path, aside) in self.set_aside.iter().rev() {
+        for (path, aside) in &self.set_aside {
             let _ = std::fs::rename(aside.as_path(), path.as_path());
         }
     }
+}
+
+/// The id of the process that set aside the file named `name`
+/// (`<name>.<pid>-<n>.vp-restore`), or `None` if it isn't one.
+fn set_aside_by(name: &str) -> Option<u32> {
+    let (rest, n) = name.strip_suffix(".vp-restore")?.rsplit_once('-')?;
+    n.parse::<usize>().ok()?;
+    rest.rsplit_once('.')?.1.parse().ok()
+}
+
+/// Remove from `folder` what restores set aside and didn't remove, because
+/// their process exited first or the removal failed (best-effort). What a
+/// running process set aside stays: it may still put it back.
+fn sweep_set_aside(root: &AbsolutePath, folder: &AbsolutePath) {
+    let Ok(entries) = std::fs::read_dir(folder.as_path()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(pid) = name.to_str().and_then(set_aside_by)
+            && pid != std::process::id()
+            && !is_running(pid)
+        {
+            remove_file_or_link(root, &folder.join(name));
+        }
+    }
+}
+
+/// Whether the process with the id `pid` is running, or may be.
+#[cfg(unix)]
+fn is_running(pid: u32) -> bool {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    i32::try_from(pid).is_ok_and(|pid| kill(Pid::from_raw(pid), None) != Err(Errno::ESRCH))
+}
+
+/// Whether the process with the id `pid` is running, or may be.
+#[cfg(windows)]
+fn is_running(pid: u32) -> bool {
+    use winapi::{
+        shared::minwindef::FALSE,
+        um::{
+            handleapi::CloseHandle,
+            minwinbase::STILL_ACTIVE,
+            processthreadsapi::{GetExitCodeProcess, OpenProcess},
+            winnt::PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+    };
+    // SAFETY: `OpenProcess` takes no pointers.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+    if process.is_null() {
+        // A process of another user can't be opened but is running.
+        return io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied;
+    }
+    let mut code = 0;
+    // SAFETY: `process` is an open handle and `code` outlives the call.
+    let running =
+        unsafe { GetExitCodeProcess(process, &raw mut code) } == FALSE || code == STILL_ACTIVE;
+    // SAFETY: `process` is an open handle, closed only here.
+    unsafe { CloseHandle(process) };
+    running
 }
 
 /// The metadata of the file or link at `path` if there is one and it is in
@@ -441,6 +541,116 @@ mod tests {
         fs::create_dir_all(&restored).unwrap();
         assert!(extract_output_archive(&restored, &archive_path).is_err());
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "must remain unchanged");
+    }
+
+    /// A file a restore set aside, which a crash or a failed removal can
+    /// leave next to an output, isn't archived with the outputs.
+    #[test]
+    fn set_aside_files_are_not_archived() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let rel = |path: &str| RelativePathBuf::new(path).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(dir.join("out/a.js"), "a").unwrap();
+        fs::write(dir.join("out/a.js.4242-0.vp-restore"), "old a").unwrap();
+        let archive_path = dir.join("output.tar.zst");
+        create_output_archive(
+            &dir,
+            &[rel("out/a.js"), rel("out/a.js.4242-0.vp-restore")],
+            &[],
+            &archive_path,
+        )
+        .unwrap();
+
+        assert_eq!(list_output_files(&archive_path).unwrap(), [Str::from("out/a.js")]);
+    }
+
+    /// The id of a process that has exited.
+    fn exited_pid() -> u32 {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    /// A restore removes what earlier restores set aside in the folders it
+    /// writes to, if the process that did is gone; a running one's stays.
+    #[test]
+    fn restoring_removes_what_exited_processes_set_aside() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let rel = |path: &str| RelativePathBuf::new(path).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(dir.join("out/a.js"), "a").unwrap();
+        let archive_path = dir.join("output.tar.zst");
+        create_output_archive(&dir, &[rel("out/a.js")], &[], &archive_path).unwrap();
+
+        let target = dir.join("target");
+        fs::create_dir_all(target.join("out")).unwrap();
+        let exited = vt_str::format!("a.js.{}-0.vp-restore", exited_pid());
+        let running = vt_str::format!("b.js.{}-7.vp-restore", std::process::id());
+        for name in [&exited, &running] {
+            fs::write(target.join("out").join(name.as_str()), "old").unwrap();
+        }
+        extract_output_archive(&target, &archive_path).unwrap();
+        assert_eq!(names(&target.join("out")), [Str::from("a.js"), running]);
+    }
+
+    /// A failed restore puts back a path the archive wrote twice as it was
+    /// before: gone, if it wasn't there.
+    #[test]
+    fn a_failed_restore_removes_a_new_file_the_archive_wrote_twice() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let archive_path = dir.join("output.tar.zst");
+        let mut builder =
+            tar::Builder::new(zstd::Encoder::new(File::create(&archive_path).unwrap(), 0).unwrap());
+        for contents in [&b"first"[..], b"second"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, "out/twice.js", contents).unwrap();
+        }
+        // A link out of the workspace, which the restore refuses to write
+        // through, so it fails after both writes.
+        let outside = tempfile::TempDir::new().unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_cksum();
+        builder.append_link(&mut header, "link", outside.path()).unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, "link/escape.js", &b"x"[..]).unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let target = dir.join("target");
+        fs::create_dir_all(target.join("out")).unwrap();
+        assert!(extract_output_archive(&target, &archive_path).is_err());
+        assert_eq!(names(&target.join("out")), [] as [Str; 0]);
+    }
+
+    /// Restores into one workspace take turns, so that a failed one can't
+    /// put back a file over what another restored meanwhile; restores into
+    /// another workspace don't wait.
+    #[test]
+    fn restores_into_one_workspace_take_turns() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache_dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let (workspace, other) = (cache_dir.join("workspace"), cache_dir.join("other"));
+        let lock = lock_restores(&cache_dir, &workspace).unwrap();
+        let held = File::open(restore_lock_path(&cache_dir, &workspace)).unwrap();
+        assert!(matches!(held.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(lock_restores(&cache_dir, &other).unwrap());
+        drop(lock);
+        held.try_lock().unwrap();
     }
 
     /// Extracting recreates empty folders and replaces a file that is there,

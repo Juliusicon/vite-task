@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use anyhow::Context as _;
 // Re-export display functions for convenience
 pub use display::{format_cache_status_inline, format_change};
 use rusqlite::{Connection, OptionalExtension as _, Params, TransactionBehavior, params};
@@ -1143,7 +1144,12 @@ impl ExecutionCache {
         let start = Instant::now();
         if let Some(archive_name) = &hit.value.output_archive {
             let archive_path = cache_dir.join(archive_name.as_str());
-            if let Err(err) = archive::extract_output_archive(workspace_root, &archive_path) {
+            // Held only while extracting, not across an await.
+            let lock = archive::lock_restores(cache_dir, workspace_root)
+                .context("failed to lock restoring into the workspace")?;
+            let extracted = archive::extract_output_archive(workspace_root, &archive_path);
+            drop(lock);
+            if let Err(err) = extracted {
                 if hit.source == CacheHitSource::Local {
                     let key = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
                     self.forget(key, &hit.value).await?;
