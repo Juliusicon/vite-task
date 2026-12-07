@@ -1128,9 +1128,11 @@ impl ExecutionCache {
     /// Restore the output files of `hit` into `workspace_root`.
     ///
     /// A remote hit is recorded locally once its outputs are restored. If
-    /// they can't be, its downloaded archive is removed instead, so the next
-    /// run fetches it again. Returns an error if the outputs can't be
-    /// restored.
+    /// they can't be, because the archive is gone, as when another process
+    /// evicted it, or can't be unpacked, the hit is dropped so that the task
+    /// runs instead: a local hit's version is removed with its archive, and a
+    /// remote hit's downloaded archive is removed, so the next run fetches it
+    /// again. Returns an error then.
     pub async fn restore(
         &self,
         cache_metadata: &CacheMetadata,
@@ -1142,10 +1144,11 @@ impl ExecutionCache {
         if let Some(archive_name) = &hit.value.output_archive {
             let archive_path = cache_dir.join(archive_name.as_str());
             if let Err(err) = archive::extract_output_archive(workspace_root, &archive_path) {
-                if hit.source == CacheHitSource::Remote {
-                    // Best-effort: the file may already be missing.
-                    let _ = std::fs::remove_file(archive_path.as_path());
+                if hit.source == CacheHitSource::Local {
+                    self.forget(cache_metadata, &hit.value).await?;
                 }
+                // Best-effort: the file may already be missing.
+                let _ = std::fs::remove_file(archive_path.as_path());
                 return Err(err.context("failed to extract the output archive"));
             }
             tracing::debug!(
@@ -1166,6 +1169,36 @@ impl ExecutionCache {
             }
         }
         tracing::debug!(source = ?hit.source, elapsed = ?start.elapsed(), "restored the outputs");
+        Ok(())
+    }
+
+    /// Remove `value`, a version of the task that `cache_metadata` describes,
+    /// so that no run hits it again. A version another process has stored
+    /// since with the same inputs differs in its archive, so it stays. If no
+    /// version of the task is left, its fingerprints go too, so that the next
+    /// lookup finds nothing rather than a changed configuration.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "lock guard must be held while the transaction runs"
+    )]
+    async fn forget(
+        &self,
+        cache_metadata: &CacheMetadata,
+        value: &CacheEntryValue,
+    ) -> anyhow::Result<()> {
+        let key = serialize_cache(&CacheEntryKey::from_metadata(cache_metadata))?;
+        let (inputs_hash, value) = (value.inputs_hash()?, serialize_cache(value)?);
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM cache_entries WHERE key = ?1 AND inputs_hash = ?2 AND value = ?3",
+            params![key, inputs_hash, value],
+        )?;
+        tx.execute(
+            "DELETE FROM task_fingerprints WHERE value = ?1 AND NOT EXISTS (SELECT 1 FROM cache_entries WHERE key = ?1)",
+            [&key],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -1838,18 +1871,27 @@ mod tests {
 
     /// A version that no real run stored or hit for 14 days expires with its
     /// archive when any key of either table is stored; one hit since stays.
-    /// A dry run's hit isn't a use.
+    /// A dry run's hit isn't a use, and a hit records its use only once a
+    /// day.
     #[tokio::test]
     async fn unused_versions_expire_with_their_archives() {
         let (_tmp, dir) = temp_dir();
         let cache = ExecutionCache::load_from_path(&dir).unwrap();
         let archive = |content: u64| dir.join(vt_str::format!("{content}.tar.zst").as_str());
+        let used_at = async |content: u64| {
+            let inputs_hash = green(content).inputs_hash().unwrap();
+            let versions = cache.versions(UNIT_TABLE, KEY).await.unwrap();
+            versions.into_iter().find(|&(hash, _)| hash == inputs_hash).unwrap().1
+        };
         for content in [1, 2] {
             std::fs::write(archive(content).as_path(), b"").unwrap();
             store(&cache, content).await;
         }
+        assert_eq!(hit_at(&cache, &dir, 2, RunKind::Real, NOW + DAY - 1).await, Some(2));
+        assert_eq!(used_at(2).await, Some(NOW));
         assert_eq!(hit_at(&cache, &dir, 1, RunKind::Dry, NOW + 10 * DAY).await, Some(1));
         assert_eq!(hit_at(&cache, &dir, 2, RunKind::Real, NOW + 10 * DAY).await, Some(2));
+        assert_eq!((used_at(1).await, used_at(2).await), (Some(NOW), Some(NOW + 10 * DAY)));
 
         let other = CacheEntryValue { output_archive: None, ..green(3) };
         let removed =
@@ -1860,19 +1902,28 @@ mod tests {
         assert_eq!(hit(&cache, &dir, 1).await, None);
         assert_eq!(hit(&cache, &dir, 2).await, Some(2));
 
-        // A task fingerprint goes when the key it points to expires.
+        // A task fingerprint goes when the key it points to expires, and
+        // stays while its key has a version.
         let db = open_raw(&dir.join("cache.db"));
-        db.execute("INSERT INTO task_fingerprints (key, value) VALUES (X'01', ?1)", [b"other"])
+        let mut insert =
+            db.prepare("INSERT INTO task_fingerprints (key, value) VALUES (?1, ?2)").unwrap();
+        insert.execute((b"to other", b"other")).unwrap();
+        insert.execute((b"to next", b"next")).unwrap();
+        cache.store(TASK_TABLE, &[(b"next".to_vec(), &other)], NOW + 30 * DAY).await.unwrap();
+        let fingerprints: Vec<Vec<u8>> = db
+            .prepare("SELECT key FROM task_fingerprints")
+            .unwrap()
+            .query_map((), |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
             .unwrap();
-        cache.store(UNIT_TABLE, &[(b"next".to_vec(), &other)], NOW + 30 * DAY).await.unwrap();
-        let fingerprints: u32 =
-            db.query_one("SELECT COUNT(*) FROM task_fingerprints", (), |r| r.get(0)).unwrap();
-        assert_eq!(fingerprints, 0);
+        assert_eq!(fingerprints, [b"to next"]);
     }
 
     /// Reopening the same cache directory keeps existing entries: the tables are
     /// created with `IF NOT EXISTS`, so a second open never wipes the database.
-    /// A database of 1.6.0-units.3, without `used_at`, gains the column.
+    /// A database of 1.6.0-units.3, without `used_at`, gains the column and
+    /// its index.
     #[test]
     fn reopening_preserves_existing_entries() {
         let (_tmp, dir) = temp_dir();
@@ -1891,12 +1942,24 @@ mod tests {
         drop(ExecutionCache::load_from_path(&dir).unwrap());
         drop(ExecutionCache::load_from_path(&dir).unwrap());
 
-        let (count, used_at): (u32, Option<i64>) = open_raw(&dir.join("cache.db"))
+        let db = open_raw(&dir.join("cache.db"));
+        let (count, used_at): (u32, Option<i64>) = db
             .query_one("SELECT COUNT(*), MAX(used_at) FROM cache_entries", (), |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .unwrap();
         assert_eq!((count, used_at), (1, None));
+        let indexes: Box<str> = db
+            .query_one(
+                "SELECT group_concat(sql, '; ') FROM (SELECT sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name)",
+                (),
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            &*indexes,
+            "CREATE INDEX cache_entries_used_at ON cache_entries (used_at); CREATE INDEX unit_entries_used_at ON unit_entries (used_at)"
+        );
     }
 
     /// Regression test for vite-plus#1785: two different schema-version

@@ -33,13 +33,13 @@ A file where the output directory goes makes restoring fail.
 
 ## `remote-cache-server run vt run build`
 
-The remote hit can't be restored, so the task fails.
+The remote hit can't be restored, so it's a miss: the task runs, and fails for the same reason.
 
 **Exit code:** 1
 
 ```
-$ vtt write-file dist/output.txt built ◉ remote cache hit, replaying
-✗ Cache restore failed: failed to extract the output archive: failed to unpack `<workspace>/dist/output.txt`: failed to unpack `dist/output.txt` into `<workspace>/dist/output.txt`: <os error>
+$ vtt write-file dist/output.txt built
+<os error>
 
 [remote-cache] POST /fetch 200 exact [1]
 [remote-cache] GET /blob/1 200
@@ -47,7 +47,7 @@ $ vtt write-file dist/output.txt built ◉ remote cache hit, replaying
 
 ## `vt run --last-details`
 
-The details include the underlying error.
+The task ran and failed.
 
 **Exit code:** 1
 
@@ -57,18 +57,13 @@ The details include the underlying error.
     Vite+ Task Runner • Execution Summary
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-Statistics:   1 task • 0 cache hits • 0 cache misses • 1 failed
+Statistics:   1 task • 0 cache hits • 1 cache miss • 1 failed
 Performance:  0% cache hit rate
 
 Task Details:
 ────────────────────────────────────────────────
-  [1] remote-cache#build: $ vtt write-file dist/output.txt built
-      → Remote cache hit, but the outputs couldn't be restored
-      ✗ Error: Cache restore failed
-        ↳ failed to extract the output archive
-        ↳ failed to unpack `<workspace>/dist/output.txt`
-        ↳ failed to unpack `dist/output.txt` into `<workspace>/dist/output.txt`
-        ↳ <os error>
+  [1] remote-cache#build: $ vtt write-file dist/output.txt built ✗ (exit code: 1)
+      → Cache miss: no previous cache entry found
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```
 

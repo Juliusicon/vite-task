@@ -35,7 +35,7 @@ use self::{
     spawn::{ChildHandle, ChildOutcome, SpawnStdio, spawn},
 };
 use super::{
-    cache::{CacheHit, CacheHitSource, CacheMiss, ExecutionCache, FileCheck, run_off_thread},
+    cache::{CacheHit, CacheMiss, ExecutionCache, FileCheck, run_off_thread},
     event::{
         CacheDisabledReason, CacheErrorKind, CacheNotUpdatedReason, CacheStatus, CacheUpdateStatus,
         ExecutionError, RunKind,
@@ -349,8 +349,9 @@ impl Report {
 /// reused from both graph-based execution and standalone synthetic execution.
 ///
 /// The full lifecycle is:
-/// 1. Cache lookup (determines cache status). If the run was cancelled by
-///    the time it ends, nothing else happens.
+/// 1. Cache lookup (determines cache status). A hit's outputs are restored
+///    here; a hit whose outputs can't be restored is a miss. If the run was
+///    cancelled by the time it ends, nothing else happens.
 /// 2. `leaf_reporter.start(cache_status)` → `StdioConfig`
 /// 3. If cache hit: replay cached outputs via `StdioConfig` writers
 /// 4. Otherwise: `spawn()` with the chosen stdio mode, drain pipes and wait
@@ -382,7 +383,6 @@ pub async fn execute_spawn(
     cache: &ExecutionCache,
     workspace_root: &Arc<AbsolutePath>,
     cache_dir: &AbsolutePath,
-    program_name: &str,
     run_kind: RunKind,
     file_check: FileCheck,
     fast_fail_token: CancellationToken,
@@ -394,7 +394,6 @@ pub async fn execute_spawn(
         cache,
         workspace_root,
         cache_dir,
-        program_name,
         run_kind,
         file_check,
         fast_fail_token,
@@ -421,7 +420,6 @@ async fn run(
     cache: &ExecutionCache,
     workspace_root: &Arc<AbsolutePath>,
     cache_dir: &AbsolutePath,
-    program_name: &str,
     run_kind: RunKind,
     file_check: FileCheck,
     fast_fail_token: CancellationToken,
@@ -468,7 +466,7 @@ async fn run(
     //    runs exactly once on every arm) and either replay the hit — no need
     //    to execute the command — or carry the globbed inputs into the run.
     let (stdio_config, globbed_inputs) = match lookup {
-        CacheLookup::Hit { hit, metadata } => {
+        CacheLookup::Hit { hit } => {
             let mut stdio_config = reporter.start(CacheStatus::Hit {
                 replayed_duration: hit.value.duration,
                 source: hit.source,
@@ -479,16 +477,7 @@ async fn run(
                 return Ok(Report::CacheHit);
             }
             let _ = stdio_config.writers.stdout_writer.write_all(units_message.as_bytes());
-            return Ok(replay_cache_hit(
-                &mut stdio_config,
-                &hit,
-                cache,
-                metadata,
-                workspace_root,
-                cache_dir,
-                program_name,
-            )
-            .await);
+            return Ok(replay_cache_hit(&mut stdio_config, &hit));
         }
         CacheLookup::Miss { miss, globbed_inputs } => {
             (reporter.start(CacheStatus::Miss(miss)), globbed_inputs)
@@ -620,10 +609,10 @@ async fn run(
 /// outcome provides: a hit owns the cached entry to replay, a miss keeps the
 /// reason plus the globbed inputs (reused by the cache-update phase after the
 /// run), and disabled has neither.
-enum CacheLookup<'a> {
-    /// Cache hit — the cached entry to replay, where it came from, and the
-    /// metadata that looked it up.
-    Hit { hit: CacheHit, metadata: &'a CacheMetadata },
+enum CacheLookup {
+    /// Cache hit — the cached entry to replay and where it came from. In a
+    /// real run, its outputs are restored.
+    Hit { hit: CacheHit },
     /// Cache miss — the detailed reason (`NotFound`, `Changed`, or a failed
     /// remote read).
     Miss { miss: CacheMiss, globbed_inputs: BTreeMap<RelativePathBuf, u64> },
@@ -631,20 +620,21 @@ enum CacheLookup<'a> {
     Disabled,
 }
 
-/// Phase 1: compute the globbed inputs and try to hit the cache. A remote hit
-/// downloads its output archive into `cache_dir`, except in a dry run. The
-/// inputs are hashed, and entries checked, off the scheduler's thread (see
-/// [`run_off_thread`]). The lookup stops when `cancel_token` is cancelled, and
-/// is then [`Report::Cancelled`] or a miss that isn't reported.
-async fn lookup_cache<'a>(
-    cache_metadata: Option<&'a CacheMetadata>,
+/// Phase 1: compute the globbed inputs and try to hit the cache. Except in a
+/// dry run, a remote hit downloads its output archive into `cache_dir`, and a
+/// hit's outputs are restored. The inputs are hashed, and entries checked, off
+/// the scheduler's thread (see [`run_off_thread`]). The lookup stops when
+/// `cancel_token` is cancelled, and is then [`Report::Cancelled`] or a miss
+/// that isn't reported.
+async fn lookup_cache(
+    cache_metadata: Option<&CacheMetadata>,
     cache: &ExecutionCache,
     workspace_root: &Arc<AbsolutePath>,
     cache_dir: &AbsolutePath,
     run_kind: RunKind,
     file_check: FileCheck,
     cancel_token: &CancellationToken,
-) -> Result<CacheLookup<'a>, Report> {
+) -> Result<CacheLookup, Report> {
     let Some(cache_metadata) = cache_metadata else {
         return Ok(CacheLookup::Disabled);
     };
@@ -684,7 +674,27 @@ async fn lookup_cache<'a>(
         )
         .await
     {
-        Ok(Some(Ok(hit))) => Ok(CacheLookup::Hit { hit, metadata: cache_metadata }),
+        Ok(Some(Ok(hit))) => {
+            // A real run restores the outputs before the hit is reported, so
+            // that a hit that can't be restored, as when another process
+            // evicted its archive, is a miss and the task runs. `restore`
+            // drops the hit then.
+            if run_kind == RunKind::Real {
+                if cancel_token.is_cancelled() {
+                    return Err(Report::Cancelled);
+                }
+                if let Err(err) =
+                    cache.restore(cache_metadata, &hit, workspace_root, cache_dir).await
+                {
+                    tracing::debug!(?err, source = ?hit.source, "couldn't restore the outputs of a hit");
+                    return Ok(CacheLookup::Miss {
+                        miss: CacheMiss::NotFound,
+                        globbed_inputs: Arc::unwrap_or_clone(globbed_inputs),
+                    });
+                }
+            }
+            Ok(CacheLookup::Hit { hit })
+        }
         // Unless the lookup was cancelled, its checks have finished and
         // dropped their references, so the inputs aren't copied.
         Ok(Some(Err(miss))) => {
@@ -697,17 +707,9 @@ async fn lookup_cache<'a>(
     }
 }
 
-/// Phase 3 (cache hit): replay the captured stdout/stderr and restore the
-/// output files.
-async fn replay_cache_hit(
-    stdio_config: &mut StdioConfig,
-    hit: &CacheHit,
-    cache: &ExecutionCache,
-    cache_metadata: &CacheMetadata,
-    workspace_root: &Arc<AbsolutePath>,
-    cache_dir: &AbsolutePath,
-    program_name: &str,
-) -> Report {
+/// Phase 3 (cache hit): replay the captured stdout/stderr. The lookup has
+/// restored the output files.
+fn replay_cache_hit(stdio_config: &mut StdioConfig, hit: &CacheHit) -> Report {
     for output in hit.value.std_outputs.iter() {
         let writer: &mut dyn std::io::Write = match output.kind {
             pipe::OutputKind::StdOut => &mut stdio_config.writers.stdout_writer,
@@ -716,26 +718,6 @@ async fn replay_cache_hit(
         let _ = writer.write_all(&output.content);
         let _ = writer.flush();
     }
-
-    // Failure here means the archive is missing or unreadable, or its files
-    // can't be written. The task fails because the cache promised the
-    // outputs would be restored.
-    if let Err(err) = cache.restore(cache_metadata, hit, workspace_root, cache_dir).await {
-        let error = match hit.source {
-            CacheHitSource::Local => {
-                ExecutionError::LocalCacheRestore { program_name: program_name.into(), source: err }
-            }
-            // Not recorded locally, so there's no entry to clear.
-            CacheHitSource::Remote => {
-                ExecutionError::Cache { kind: CacheErrorKind::Restore, source: err }
-            }
-        };
-        return Report::Failed {
-            cache_update: CacheUpdateStatus::NotUpdated(CacheNotUpdatedReason::CacheHit),
-            error,
-        };
-    }
-
     Report::CacheHit
 }
 

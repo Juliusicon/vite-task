@@ -86,8 +86,8 @@ struct UnitsFileContent<'a> {
 /// Otherwise a miss, with the units file written for the run. An empty
 /// unit list is a miss too, so the task runs. The message says which.
 #[expect(clippy::too_many_arguments, reason = "forwarded from the spawn pipeline")]
-pub(super) async fn lookup<'a>(
-    metadata: &'a CacheMetadata,
+pub(super) async fn lookup(
+    metadata: &CacheMetadata,
     units_config: &ResolvedGlobConfig,
     cache: &ExecutionCache,
     workspace_root: &Arc<AbsolutePath>,
@@ -95,7 +95,7 @@ pub(super) async fn lookup<'a>(
     run_kind: RunKind,
     file_check: FileCheck,
     cancel_token: &CancellationToken,
-) -> Result<(CacheLookup<'a>, Option<UnitsPlan>, Str), Report> {
+) -> Result<(CacheLookup, Option<UnitsPlan>, Str), Report> {
     let lookup_error = |source: anyhow::Error| {
         Report::failed(ExecutionError::Cache { kind: CacheErrorKind::Lookup, source })
     };
@@ -172,7 +172,7 @@ pub(super) async fn lookup<'a>(
 ",
             units.len()
         );
-        return Ok((CacheLookup::Hit { hit, metadata }, None, message));
+        return Ok((CacheLookup::Hit { hit }, None, message));
     };
 
     let message = vt_str::format!(

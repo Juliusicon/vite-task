@@ -33,9 +33,9 @@ steps = [
 ]
 
 [[e2e]]
-name = "output_globs___missing_archive_fails_cache_hit"
+name = "output_globs___unrestorable_hit_reruns_the_task"
 comment = """
-When the archive of a cache hit is missing, its output files can't be restored. The run fails and suggests clearing the cache, after which the task executes again.
+A hit whose outputs can't be restored, because another run evicted its archive or the archive can't be unpacked, is a miss: its cached run is removed with its archive, and the task runs. It never passes without running.
 """
 steps = [
   { argv = [
@@ -54,22 +54,47 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "second run — cache hit, but restoring fails, so the run fails" },
-  { argv = [
-    "vt",
-    "run",
-    "--last-details",
-  ], comment = "the task is reported as failed, with its error" },
-  { argv = [
-    "vt",
-    "cache",
-    "clean",
-  ], comment = "clear the cache, as the error suggests" },
+  ], comment = "the archive is gone, so the task runs and stores a new one" },
   { argv = [
     "vt",
     "run",
     "build",
-  ], comment = "third run — cache miss, so the task executes" },
+  ], comment = "the new run hits" },
+  { argv = [
+    "vtt",
+    "rm",
+    "-rf",
+    "dist",
+  ] },
+  { argv = [
+    "vtt",
+    "write-file",
+    "dist",
+    "file",
+  ], comment = "a file where the output directory goes makes unpacking the archive fail" },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "the hit can't be restored, so the task runs, and fails for the same reason", redact = { '(?m)^.*\(os error \d+\)$' = '<os error>' } },
+  { argv = [
+    "vtt",
+    "list-dir",
+    "node_modules/.vite/task-cache",
+    "--ext",
+    ".tar.zst",
+    "--recursive",
+  ], comment = "the cached run went with its archive" },
+  { argv = [
+    "vtt",
+    "rm",
+    "dist",
+  ] },
+  { argv = [
+    "vt",
+    "run",
+    "build",
+  ], comment = "nothing is cached, so the task runs" },
 ]
 
 [[e2e]]

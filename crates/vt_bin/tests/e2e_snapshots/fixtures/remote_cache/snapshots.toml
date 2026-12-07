@@ -456,12 +456,12 @@ steps = [
     "vt",
     "run",
     "build",
-  ], comment = "The remote hit can't be restored, so the task fails." },
+  ], comment = "The remote hit can't be restored, so it's a miss: the task runs, and fails for the same reason.", redact = { '(?m)^.*\(os error \d+\)$' = '<os error>' } },
   { argv = [
     "vt",
     "run",
     "--last-details",
-  ], comment = "The details include the underlying error." },
+  ], comment = "The task ran and failed." },
   { argv = [
     "vtt",
     "list-dir",

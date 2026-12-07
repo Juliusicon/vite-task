@@ -57,9 +57,6 @@ struct ExecutionContext<'a> {
     workspace_root: &'a Arc<AbsolutePath>,
     /// Directory where cache files (db, archives) are stored.
     cache_dir: &'a AbsolutePath,
-    /// Public-facing program name (e.g. `vp`), used in user-facing error
-    /// messages that suggest a CLI command (e.g. `cache clean`).
-    program_name: &'a str,
     /// In a dry run, each leaf is looked up and reported as in a real run, but
     /// nothing runs: see [`execute_spawn`].
     run_kind: RunKind,
@@ -260,7 +257,6 @@ impl ExecutionContext<'_> {
                     self.cache,
                     self.workspace_root,
                     self.cache_dir,
-                    self.program_name,
                     self.run_kind,
                     self.file_check,
                     self.fast_fail_token.clone(),
@@ -335,7 +331,6 @@ impl Session<'_> {
             cache,
             workspace_root: &self.workspace_path,
             cache_dir: &self.cache_path,
-            program_name: self.program_name.as_str(),
             run_kind,
             file_check,
             fast_fail_token,
