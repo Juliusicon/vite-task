@@ -3,9 +3,10 @@
 use std::{
     fs::File,
     io::{self, Read},
+    path::{Component, Components},
 };
 
-use vt_path::{AbsolutePath, RelativePathBuf};
+use vt_path::{AbsolutePath, AbsolutePathBuf, RelativePathBuf};
 use vt_str::Str;
 
 /// Create a tar.zst archive from workspace-relative output paths and output
@@ -83,7 +84,11 @@ pub fn file_size(path: &AbsolutePath) -> Option<u64> {
 /// Extract a tar.zst archive, restoring files, folders and symbolic links
 /// relative to workspace root.
 ///
-/// Parent directories are created automatically. Existing files are overwritten.
+/// Parent directories are created automatically. Existing files are
+/// overwritten. If extracting fails part way, as when the archive breaks off,
+/// the files and links it restored are removed again, so that no task finds a
+/// partial set of its outputs, such as a `.tsbuildinfo` without the files it
+/// describes. Folders stay.
 ///
 /// # Errors
 ///
@@ -93,47 +98,97 @@ pub fn extract_output_archive(
     archive_path: &AbsolutePath,
 ) -> anyhow::Result<()> {
     let file = File::open(archive_path.as_path())?;
-    let decoder = zstd::Decoder::new(file)?;
-    let mut archive = tar::Archive::new(decoder);
+    let mut archive = tar::Archive::new(zstd::Decoder::new(file)?);
+    // As `tar::Archive::unpack` does: the canonical root is a verbatim (`\\?\`)
+    // path on Windows, which lifts the path length limit.
+    let root = std::fs::canonicalize(workspace_root.as_path())
+        .ok()
+        .and_then(AbsolutePathBuf::new)
+        .unwrap_or_else(|| workspace_root.to_absolute_path_buf());
+    let mut restored = Vec::new();
+    let result = unpack(&mut archive, &root, &mut restored);
+    if result.is_err() {
+        for path in &restored {
+            remove_restored(&root, path);
+        }
+    }
+    result
+}
 
-    #[cfg(not(windows))]
-    archive.unpack(workspace_root.as_path())?;
+/// [`tar::Archive::unpack`] into `root`, pushing the path of each file and
+/// link to `restored` before it is written. On Windows, a restored link whose
+/// target is a directory becomes a directory link: `tar` creates every link
+/// with `symlink_file` there, and Windows doesn't follow a file link to a
+/// directory. Links are fixed up once every entry is unpacked, so their
+/// targets exist when they are checked.
+fn unpack(
+    archive: &mut tar::Archive<impl Read>,
+    root: &AbsolutePath,
+    restored: &mut Vec<AbsolutePathBuf>,
+) -> anyhow::Result<()> {
+    // As `tar` does, folders come last, so that a read-only one can't keep
+    // its contents from being written.
+    let mut folders = Vec::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.header().entry_type().is_dir() {
+            folders.push(entry);
+            continue;
+        }
+        let Some(path) = destination(root, entry.path()?.components()) else {
+            continue;
+        };
+        restored.push(path);
+        entry.unpack_in(root.as_path())?;
+    }
+    folders.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for mut folder in folders {
+        folder.unpack_in(root.as_path())?;
+    }
     #[cfg(windows)]
-    unpack_with_directory_links(&mut archive, workspace_root)?;
+    for link in restored.iter().filter(|path| path.as_path().is_symlink()) {
+        let target = std::fs::read_link(link.as_path())?;
+        if link.parent().is_some_and(|parent| parent.join(&target).as_path().is_dir()) {
+            std::fs::remove_file(link.as_path())?;
+            std::os::windows::fs::symlink_dir(&target, link.as_path())?;
+        }
+    }
     Ok(())
 }
 
-/// [`tar::Archive::unpack`], except that a restored link whose target is a
-/// directory becomes a directory link: `tar` creates every link with
-/// `symlink_file` on Windows, and Windows doesn't follow a file link to a
-/// directory. Links are fixed up once every entry is unpacked, so their targets
-/// exist when they are checked.
-#[cfg(windows)]
-fn unpack_with_directory_links(
-    archive: &mut tar::Archive<impl Read>,
-    workspace_root: &AbsolutePath,
-) -> anyhow::Result<()> {
-    // As `tar::Archive::unpack` does: the canonical root is a verbatim (`\\?\`)
-    // path, which lifts Windows' path length limit.
-    let root = std::fs::canonicalize(workspace_root.as_path())
-        .unwrap_or_else(|_| workspace_root.as_path().to_path_buf());
-    let mut links = Vec::new();
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let is_link = entry.header().entry_type().is_symlink();
-        let link = root.join(entry.path()?);
-        if entry.unpack_in(&root)? && is_link {
-            links.push(link);
+/// Where [`tar::Entry::unpack_in`] writes the entry at the path of
+/// `components` under `root`, or `None` if it skips it, as it does a path
+/// with a `..` part.
+fn destination(root: &AbsolutePath, components: Components<'_>) -> Option<AbsolutePathBuf> {
+    let mut destination = root.to_absolute_path_buf();
+    for part in components {
+        match part {
+            Component::Normal(part) => destination.push(part),
+            Component::ParentDir => return None,
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
         }
     }
-    for link in links {
-        let target = std::fs::read_link(&link)?;
-        if link.parent().is_some_and(|parent| parent.join(&target).is_dir()) {
-            std::fs::remove_file(&link)?;
-            std::os::windows::fs::symlink_dir(&target, &link)?;
-        }
+    (destination != root).then_some(destination)
+}
+
+/// Remove the file or link at `path`, restored from an archive that then
+/// failed (best-effort). A path outside `root`, which `tar` refused to write
+/// through a link, and a folder are left alone.
+fn remove_restored(root: &AbsolutePath, path: &AbsolutePath) {
+    let inside = path
+        .parent()
+        .and_then(|parent| std::fs::canonicalize(parent.as_path()).ok())
+        .is_some_and(|parent| parent.starts_with(root.as_path()));
+    let Ok(metadata) = std::fs::symlink_metadata(path.as_path()) else {
+        return;
+    };
+    if !inside || metadata.is_dir() {
+        return;
     }
-    Ok(())
+    // A directory link, which the Windows fix-up makes, is removed as a folder.
+    let _ = std::fs::remove_file(path.as_path()).or_else(|err| {
+        if metadata.is_symlink() { std::fs::remove_dir(path.as_path()) } else { Err(err) }
+    });
 }
 
 /// Read a tar.zst output archive from `reader` to the end without writing any
@@ -215,6 +270,45 @@ mod tests {
         for corrupt in [&archive[..archive.len() - 1], b"corrupt"] {
             assert!(read_output_archive(corrupt, |_| {}).is_err());
         }
+    }
+
+    /// An archive that breaks off after its first file leaves none of its
+    /// files behind, also not one it replaced, and touches no other file.
+    #[test]
+    fn a_broken_archive_leaves_no_files_behind() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
+        let rel = |path: &str| RelativePathBuf::new(path).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(dir.join("out/first.tsbuildinfo"), "complete").unwrap();
+        // Noise, which zstd stores as is, so the cut falls inside this file.
+        let mut state = 1_u64;
+        let noise: Vec<u8> = (0..1 << 20)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                state.to_be_bytes()[0]
+            })
+            .collect();
+        fs::write(dir.join("out/second.js"), noise).unwrap();
+        let archive_path = dir.join("output.tar.zst");
+        create_output_archive(
+            &dir,
+            &[rel("out/first.tsbuildinfo"), rel("out/second.js")],
+            &[],
+            &archive_path,
+        )
+        .unwrap();
+        let archive = fs::read(&archive_path).unwrap();
+        fs::write(&archive_path, &archive[..archive.len() / 2]).unwrap();
+
+        let target = dir.join("target");
+        fs::create_dir_all(target.join("out")).unwrap();
+        fs::write(target.join("out/first.tsbuildinfo"), "stale").unwrap();
+        fs::write(target.join("out/mine.txt"), "mine").unwrap();
+        assert!(extract_output_archive(&target, &archive_path).is_err());
+        assert!(!target.join("out/first.tsbuildinfo").as_path().exists());
+        assert!(!target.join("out/second.js").as_path().exists());
+        assert_eq!(fs::read_to_string(target.join("out/mine.txt")).unwrap(), "mine");
     }
 
     fn symlink(target: &str, link: &AbsolutePath, directory: bool) {
