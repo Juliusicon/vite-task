@@ -86,9 +86,10 @@ pub fn file_size(path: &AbsolutePath) -> Option<u64> {
 ///
 /// Parent directories are created automatically. Existing files are
 /// overwritten. If extracting fails part way, as when the archive breaks off,
-/// the files and links it restored are removed again, so that no task finds a
-/// partial set of its outputs, such as a `.tsbuildinfo` without the files it
-/// describes. Folders stay.
+/// the workspace is left as it was: the files and links it wrote are removed
+/// and the ones it replaced are put back, so that no task finds a partial set
+/// of its outputs, such as a `.tsbuildinfo` without the files it describes.
+/// Folders it created stay.
 ///
 /// # Errors
 ///
@@ -105,26 +106,22 @@ pub fn extract_output_archive(
         .ok()
         .and_then(AbsolutePathBuf::new)
         .unwrap_or_else(|| workspace_root.to_absolute_path_buf());
-    let mut restored = Vec::new();
+    let mut restored = Restored::default();
     let result = unpack(&mut archive, &root, &mut restored);
-    if result.is_err() {
-        for path in &restored {
-            remove_restored(&root, path);
-        }
-    }
+    restored.finish(&root, result.is_ok());
     result
 }
 
-/// [`tar::Archive::unpack`] into `root`, pushing the path of each file and
-/// link to `restored` before it is written. On Windows, a restored link whose
-/// target is a directory becomes a directory link: `tar` creates every link
-/// with `symlink_file` there, and Windows doesn't follow a file link to a
+/// [`tar::Archive::unpack`] into `root`, adding each file and link to
+/// `restored` before it is written. On Windows, a restored link whose target
+/// is a directory becomes a directory link: `tar` creates every link with
+/// `symlink_file` there, and Windows doesn't follow a file link to a
 /// directory. Links are fixed up once every entry is unpacked, so their
 /// targets exist when they are checked.
 fn unpack(
     archive: &mut tar::Archive<impl Read>,
     root: &AbsolutePath,
-    restored: &mut Vec<AbsolutePathBuf>,
+    restored: &mut Restored,
 ) -> anyhow::Result<()> {
     // As `tar` does, folders come last, so that a read-only one can't keep
     // its contents from being written.
@@ -138,7 +135,7 @@ fn unpack(
         let Some(path) = destination(root, entry.path()?.components()) else {
             continue;
         };
-        restored.push(path);
+        restored.add(root, path)?;
         entry.unpack_in(root.as_path())?;
     }
     folders.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
@@ -146,7 +143,7 @@ fn unpack(
         folder.unpack_in(root.as_path())?;
     }
     #[cfg(windows)]
-    for link in restored.iter().filter(|path| path.as_path().is_symlink()) {
+    for link in restored.written.iter().filter(|path| path.as_path().is_symlink()) {
         let target = std::fs::read_link(link.as_path())?;
         if link.parent().is_some_and(|parent| parent.join(&target).as_path().is_dir()) {
             std::fs::remove_file(link.as_path())?;
@@ -171,20 +168,71 @@ fn destination(root: &AbsolutePath, components: Components<'_>) -> Option<Absolu
     (destination != root).then_some(destination)
 }
 
-/// Remove the file or link at `path`, restored from an archive that then
-/// failed (best-effort). A path outside `root`, which `tar` refused to write
-/// through a link, and a folder are left alone.
-fn remove_restored(root: &AbsolutePath, path: &AbsolutePath) {
+/// The files and links an extraction writes, and those it replaces, set
+/// aside until it is done.
+#[derive(Default)]
+struct Restored {
+    written: Vec<AbsolutePathBuf>,
+    /// Each replaced path, with where it was set aside, in order.
+    set_aside: Vec<(AbsolutePathBuf, AbsolutePathBuf)>,
+}
+
+impl Restored {
+    /// Note that `path` is about to be written, first setting aside the file
+    /// or link there, so that a failed extraction can put it back.
+    fn add(&mut self, root: &AbsolutePath, path: AbsolutePathBuf) -> io::Result<()> {
+        if file_or_link_in(root, &path).is_some()
+            && let (Some(parent), Some(name)) = (path.parent(), path.as_path().file_name())
+        {
+            let mut aside = name.to_os_string();
+            aside.push(
+                vt_str::format!(".{}-{}.vp-restore", std::process::id(), self.set_aside.len())
+                    .as_str(),
+            );
+            let aside = parent.join(aside);
+            std::fs::rename(path.as_path(), aside.as_path())?;
+            self.set_aside.push((path.clone(), aside));
+        }
+        self.written.push(path);
+        Ok(())
+    }
+
+    /// Drop what was set aside if the extraction `succeeded`; otherwise
+    /// remove what it wrote and put back what it replaced (best-effort).
+    fn finish(self, root: &AbsolutePath, succeeded: bool) {
+        if succeeded {
+            for (_, aside) in &self.set_aside {
+                remove_file_or_link(root, aside);
+            }
+            return;
+        }
+        for path in &self.written {
+            remove_file_or_link(root, path);
+        }
+        // Newest first, so a path the archive wrote twice ends as it began.
+        for (path, aside) in self.set_aside.iter().rev() {
+            let _ = std::fs::rename(aside.as_path(), path.as_path());
+        }
+    }
+}
+
+/// The metadata of the file or link at `path` if there is one and it is in
+/// `root`, which a path `tar` refused to write through a link isn't.
+fn file_or_link_in(root: &AbsolutePath, path: &AbsolutePath) -> Option<std::fs::Metadata> {
     let inside = path
         .parent()
         .and_then(|parent| std::fs::canonicalize(parent.as_path()).ok())
         .is_some_and(|parent| parent.starts_with(root.as_path()));
-    let Ok(metadata) = std::fs::symlink_metadata(path.as_path()) else {
+    let metadata = std::fs::symlink_metadata(path.as_path()).ok()?;
+    (inside && !metadata.is_dir()).then_some(metadata)
+}
+
+/// Remove the file or link at `path` in `root`, if there is one
+/// (best-effort).
+fn remove_file_or_link(root: &AbsolutePath, path: &AbsolutePath) {
+    let Some(metadata) = file_or_link_in(root, path) else {
         return;
     };
-    if !inside || metadata.is_dir() {
-        return;
-    }
     // A directory link, which the Windows fix-up makes, is removed as a folder.
     let _ = std::fs::remove_file(path.as_path()).or_else(|err| {
         if metadata.is_symlink() { std::fs::remove_dir(path.as_path()) } else { Err(err) }
@@ -272,15 +320,27 @@ mod tests {
         }
     }
 
-    /// An archive that breaks off after its first file leaves none of its
-    /// files behind, also not one it replaced, and touches no other file.
+    /// The names of the files and folders in `dir`, sorted.
+    fn names(dir: &AbsolutePath) -> Vec<Str> {
+        let mut names: Vec<Str> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| Str::from(entry.unwrap().file_name().to_str().unwrap()))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// An archive that breaks off after its first files leaves the
+    /// workspace as it found it: the file it created goes, the one it
+    /// replaced comes back, as another task may have restored it.
     #[test]
-    fn a_broken_archive_leaves_no_files_behind() {
+    fn a_broken_archive_leaves_the_workspace_as_it_was() {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = AbsolutePathBuf::new(tmp.path().to_path_buf()).unwrap();
         let rel = |path: &str| RelativePathBuf::new(path).unwrap();
         fs::create_dir_all(dir.join("out")).unwrap();
         fs::write(dir.join("out/first.tsbuildinfo"), "complete").unwrap();
+        fs::write(dir.join("out/fresh.js"), "fresh").unwrap();
         // Noise, which zstd stores as is, so the cut falls inside this file.
         let mut state = 1_u64;
         let noise: Vec<u8> = (0..1 << 20)
@@ -293,7 +353,7 @@ mod tests {
         let archive_path = dir.join("output.tar.zst");
         create_output_archive(
             &dir,
-            &[rel("out/first.tsbuildinfo"), rel("out/second.js")],
+            &[rel("out/first.tsbuildinfo"), rel("out/fresh.js"), rel("out/second.js")],
             &[],
             &archive_path,
         )
@@ -306,8 +366,8 @@ mod tests {
         fs::write(target.join("out/first.tsbuildinfo"), "stale").unwrap();
         fs::write(target.join("out/mine.txt"), "mine").unwrap();
         assert!(extract_output_archive(&target, &archive_path).is_err());
-        assert!(!target.join("out/first.tsbuildinfo").as_path().exists());
-        assert!(!target.join("out/second.js").as_path().exists());
+        assert_eq!(names(&target.join("out")), ["first.tsbuildinfo", "mine.txt"]);
+        assert_eq!(fs::read_to_string(target.join("out/first.tsbuildinfo")).unwrap(), "stale");
         assert_eq!(fs::read_to_string(target.join("out/mine.txt")).unwrap(), "mine");
     }
 
@@ -383,6 +443,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "must remain unchanged");
     }
 
+    /// Extracting recreates empty folders and replaces a file that is there,
+    /// leaving nothing else behind.
     #[test]
     fn extracting_recreates_empty_folders() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -395,9 +457,11 @@ mod tests {
             .unwrap();
 
         let target = AbsolutePathBuf::new(tmp.path().join("target")).unwrap();
-        std::fs::create_dir_all(target.as_path()).unwrap();
+        std::fs::create_dir_all(target.join("out").as_path()).unwrap();
+        std::fs::write(target.join("out/a.txt").as_path(), "old").unwrap();
         extract_output_archive(&target, &archive_path).unwrap();
         assert!(target.join("out/empty").as_path().is_dir());
         assert_eq!(std::fs::read_to_string(target.join("out/a.txt").as_path()).unwrap(), "a");
+        assert_eq!(names(&target.join("out")), ["a.txt", "empty"]);
     }
 }
