@@ -4,10 +4,13 @@ use core::{
 };
 
 use bitflags::bitflags;
-use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
-    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc,
-    VirtualFree,
+use windows_sys::Win32::System::{
+    Memory::{
+        CreateFileMappingW, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_MAPPED_VIEW_ADDRESS,
+        MapViewOfFile3, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc, VirtualFree,
+    },
+    SystemServices::MEM_TOP_DOWN,
+    Threading::GetCurrentProcess,
 };
 
 use crate::{BorrowedHandle, OwnedHandle, Result, SecurityAttributes};
@@ -24,15 +27,6 @@ pub enum PageProtection {
 }
 
 bitflags! {
-    /// Access requested for a mapped view.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct MappingAccess: u32 {
-        /// Permit reads from the view.
-        const READ = FILE_MAP_READ;
-        /// Permit writes to the view.
-        const WRITE = FILE_MAP_WRITE;
-    }
-
     /// How `VirtualAlloc` claims address space.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct AllocationType: u32 {
@@ -149,28 +143,38 @@ pub fn create_file_mapping(
     Ok(unsafe { OwnedHandle::from_raw_handle(mapping) })
 }
 
-/// Calls `MapViewOfFile` and returns the new owned view.
+/// Calls `MapViewOfFile3` with `MEM_TOP_DOWN` and returns the new owned view.
+///
+/// The view takes the highest free addresses. Placed bottom-up, a large view
+/// lands just above a fixed-base executable and covers addresses its runtime
+/// maps at fixed positions later: an MSYS2 or Cygwin program then dies with
+/// `MapViewOfFileEx 'shared.5' ... Win32 error 487` before `main`.
 ///
 /// # Errors
 ///
-/// Returns the error reported by `MapViewOfFile`.
+/// Returns the error reported by `MapViewOfFile3`.
 pub fn map_view_of_file(
     mapping: BorrowedHandle<'_>,
-    access: MappingAccess,
-    file_offset_high: u32,
-    file_offset_low: u32,
+    protection: PageProtection,
+    offset: u64,
     bytes_to_map: usize,
 ) -> Result<MappingView> {
-    // SAFETY: `mapping` keeps the opaque handle open for the call. Windows
-    // verifies that it names a file-mapping object and validates the access,
-    // offset, and size; any mismatch is reported as a null result.
+    // SAFETY: `mapping` keeps the opaque handle open for the call and the
+    // current-process pseudo handle is always valid. No base address and no
+    // extended parameters are passed. Windows verifies that the handle names a
+    // file-mapping object and validates the protection, offset, and size; any
+    // mismatch is reported as a null result.
     let view = unsafe {
-        MapViewOfFile(
+        MapViewOfFile3(
             mapping.as_raw_handle(),
-            access.bits(),
-            file_offset_high,
-            file_offset_low,
+            GetCurrentProcess(),
+            ptr::null(),
+            offset,
             bytes_to_map,
+            MEM_TOP_DOWN,
+            protection as u32,
+            ptr::null_mut(),
+            0,
         )
     };
     let Some(ptr) = core::ptr::NonNull::new(view.Value.cast::<u8>()) else {

@@ -253,6 +253,14 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn view_takes_the_highest_free_addresses() {
+        let path = BackingPath::new();
+        let mapping = create(path.as_c_str(), SIZE).unwrap().map().unwrap();
+        assert!(mapping.as_ptr() as usize >= 1 << 46, "view at {:p}", mapping.as_ptr());
+    }
+
+    #[cfg(windows)]
     fn backing_file_sizes(path: &BackingPath) -> (u64, u64) {
         let file = File::open(&path.path).unwrap();
         super::windows::file_sizes(&file).unwrap()

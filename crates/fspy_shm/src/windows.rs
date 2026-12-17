@@ -8,7 +8,7 @@ use std::{fs::File, io, os::windows::io::AsRawHandle as _};
 use fspy_nostd::{
     BorrowedHandle, OsCStr, Result, Thin, bool_result,
     fs::{CreationDisposition, FileAccess, FileOptions, FileShare},
-    mm::{MappingAccess, PageProtection},
+    mm::PageProtection,
 };
 #[cfg(test)]
 use windows_sys::Win32::Storage::FileSystem::{
@@ -239,8 +239,7 @@ impl ShmHandle {
         )?;
         let view = fspy_nostd::mm::map_view_of_file(
             mapping.as_handle(),
-            MappingAccess::READ | MappingAccess::WRITE,
-            0,
+            PageProtection::ReadWrite,
             0,
             len,
         )?;
